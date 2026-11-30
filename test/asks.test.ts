@@ -6,7 +6,7 @@ import { Outbox, type AgentState, type Courier } from "../server/outbox";
 import { AskAlreadyClosedError, AskOwnerLiveError, AsksService, AskTargetNotLiveError, type ActLogEntry, type AdminLogEntry, type OwnerState as AdminOwnerState } from "../server/service";
 import { AskStore } from "../server/store";
 import { RunStatus, type OwnerState } from "../server/run-status";
-import { firstExpanded, latestRelays, OPEN_STATUSES, pillLabel, visibleActions, type Ask } from "../shared/asks";
+import { firstExpanded, goToTargets, latestRelays, OPEN_STATUSES, pillLabel, visibleActions, type Ask } from "../shared/asks";
 
 class FakeCourier implements Courier {
   states = new Map<string, AgentState>();
@@ -578,5 +578,73 @@ describe("composer pill label", () => {
     const label = pillLabel(asks, AGENT);
     // Then
     expect(label).toBe("Asks · 2 · 1 in progress");
+  });
+});
+
+describe("Go to pill targets", () => {
+  const newest = { agentId: AGENT, at: "2026-11-17T10:05:00.000Z", batch: "newest" };
+  const older = { agentId: AGENT, at: "2026-11-17T10:00:00.000Z", batch: "older" };
+  const ask = (ownerAgentId: string, status: Ask["status"], stamp: NonNullable<Ask["relayedTo"]>[number]) =>
+    ({ ownerAgentId, status, relayedTo: [stamp] });
+
+  it("Given two owners in one relay, When choosing Go to targets, Then the owners appear in pointer order", () => {
+    // Given
+    const asks = [
+      ask("agent-3", "in_progress", { ...newest, index: 1 }),
+      ask("agent-2", "open", { ...newest, index: 0 }),
+    ];
+    // When
+    const targets = goToTargets(asks, AGENT);
+    // Then
+    expect(targets).toEqual(["agent-2", "agent-3"]);
+  });
+
+  it("Given an older and a newer relay, When choosing Go to targets, Then only the newer relay's owners appear", () => {
+    // Given
+    const asks = [
+      ask("agent-2", "open", older),
+      ask("agent-3", "open", newest),
+      ask("agent-4", "open", { ...newest, agentId: "other-reader" }),
+    ];
+    // When
+    const targets = goToTargets(asks, AGENT);
+    // Then
+    expect(targets).toEqual(["agent-3"]);
+  });
+
+  it("Given a done ask, a duplicate owner and the reader's own ask, When choosing Go to targets, Then only the eligible owner appears once", () => {
+    // Given
+    const asks = [
+      ask("agent-2", "done", { ...newest, index: 0 }),
+      ask("agent-3", "open", { ...newest, index: 1 }),
+      ask("agent-3", "in_progress", { ...newest, index: 2 }),
+      ask(AGENT, "open", { ...newest, index: 3 }),
+    ];
+    // When
+    const targets = goToTargets(asks, AGENT);
+    // Then
+    expect(targets).toEqual(["agent-3"]);
+  });
+
+  it("Given a closed newest relay, When choosing Go to targets, Then an older open ask does not supply a target", () => {
+    // Given
+    const asks = [ask("agent-2", "open", older), ask("agent-3", "done", newest)];
+    // When
+    const targets = goToTargets(asks, AGENT);
+    // Then
+    expect(targets).toEqual([]);
+  });
+
+  it("Given legacy relays without a batch, When choosing Go to targets, Then only owners with the newest relay time appear", () => {
+    // Given
+    const asks = [
+      ask("agent-2", "open", { agentId: AGENT, at: older.at }),
+      ask("agent-3", "open", { agentId: AGENT, at: newest.at }),
+      ask("agent-4", "open", { agentId: AGENT, at: newest.at }),
+    ];
+    // When
+    const targets = goToTargets(asks, AGENT);
+    // Then
+    expect(targets).toEqual(["agent-3", "agent-4"]);
   });
 });

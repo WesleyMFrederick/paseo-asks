@@ -1,4 +1,5 @@
 import type {
+  PluginButtonBehavior,
   PluginButtonContentProps,
   PluginButtonRegistration,
   PluginClientContext,
@@ -7,9 +8,10 @@ import type {
   PluginWorkspacePanelProps,
 } from "@getpaseo/plugin/client";
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
+import { useEffect, useRef } from "react";
 import { Text } from "react-native";
 import { AgentAsks, AsksView, POLL_MS, useAsks } from "./client/AsksView";
-import { listAsks, pillLabel } from "./shared/asks";
+import { goToTargets, listAsks, pillLabel } from "./shared/asks";
 
 function WorkspacePanel({ theme, layout, workspaceId, navigation }: PluginWorkspacePanelProps) {
   return (
@@ -29,6 +31,22 @@ function GlobalScreen({ theme, layout, navigation }: PluginScreenProps) {
       compact={layout.compact}
       openAgent={navigation ? (agentId) => navigation.openAgent({ agentId }) : undefined}
     />
+  );
+}
+
+function GoToScreen({ theme, navigation, params }: PluginScreenProps) {
+  const { agentId } = params;
+  const opened = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (!navigation || !agentId || opened.current === agentId) return;
+    opened.current = agentId;
+    navigation.openAgent({ agentId });
+  }, [agentId, navigation]);
+
+  return (
+    <Text style={{ color: theme.colors.foregroundMuted }}>
+      {navigation ? "Opening thread…" : "This Paseo version cannot open threads from add-ons."}
+    </Text>
   );
 }
 
@@ -65,15 +83,33 @@ function pillPopover(client: PluginClientContext) {
   };
 }
 
-/** A composer pill per agent with its open asks; pressing it shows them and a Refresh. */
+/** The per-agent composer pills: relay destinations and the ask list. */
 function contributePills(client: PluginClientContext): () => void {
   const pills = new Map<string, PluginButtonRegistration>();
+  const goToPills = new Map<string, PluginButtonRegistration>();
+  const agentTitles = new Map<string, string | null>();
   const lifetime = new AbortController();
   const PillPopover = pillPopover(client);
+  const goTo = (agentId: string): PluginButtonBehavior => ({
+    kind: "action",
+    onPress: () => client.openScreen({ screenId: "goto", params: { agentId } }),
+  });
+  const titleOrShortId = (agentId: string) => agentTitles.get(agentId) ?? agentId.slice(0, 8);
 
-  const register = (agent: { id: string; workspaceId?: string | null }) => {
-    if (lifetime.signal.aborted || !agent.workspaceId || pills.has(agent.id)) return;
+  const register = (agent: { id: string; title: string | null; workspaceId?: string | null }) => {
+    if (lifetime.signal.aborted) return;
+    agentTitles.set(agent.id, agent.title);
+    if (!agent.workspaceId || pills.has(agent.id)) return;
     const { id: agentId, workspaceId } = agent;
+    goToPills.set(
+      agentId,
+      client.addComposerPill({
+        id: "goto",
+        workspaceId,
+        agentId,
+        button: { title: "Go to thread", icon: "ArrowUpRight", visible: false, behavior: { kind: "menu", items: [] } },
+      }),
+    );
     pills.set(
       agentId,
       client.addComposerPill({
@@ -87,11 +123,33 @@ function contributePills(client: PluginClientContext): () => void {
   const drop = (agentId: string) => {
     pills.get(agentId)?.remove();
     pills.delete(agentId);
+    goToPills.get(agentId)?.remove();
+    goToPills.delete(agentId);
+    agentTitles.delete(agentId);
   };
 
   const refreshCounts = async () => {
-    const { asks } = await client.rpc(listAsks, {});
+    // Closed asks still determine which relay is newest.
+    const { asks } = await client.rpc(listAsks, { includeClosed: true });
     for (const [agentId, pill] of pills) pill.update({ label: pillLabel(asks, agentId) });
+    for (const [agentId, pill] of goToPills) {
+      const targets = goToTargets(asks, agentId);
+      const [target] = targets;
+      if (target === undefined) {
+        pill.update({ visible: false });
+      } else if (targets.length === 1) {
+        pill.update({ visible: true, label: `Go to ${titleOrShortId(target)}`, behavior: goTo(target) });
+      } else {
+        pill.update({
+          visible: true,
+          label: `Go to · ${targets.length}`,
+          behavior: {
+            kind: "menu",
+            items: targets.map((id) => ({ kind: "item", id, title: titleOrShortId(id), behavior: goTo(id) })),
+          },
+        });
+      }
+    }
   };
   const timer = setInterval(() => void refreshCounts().catch(() => undefined), POLL_MS * 2);
 
@@ -101,6 +159,7 @@ function contributePills(client: PluginClientContext): () => void {
       subscription.subscribe({
         snapshot: ({ entries }) => {
           for (const agentId of [...pills.keys()]) drop(agentId);
+          agentTitles.clear();
           for (const { agent } of entries) register(agent);
           void refreshCounts().catch(() => undefined);
         },
@@ -127,6 +186,7 @@ function contributePills(client: PluginClientContext): () => void {
 export default function contribute(client: PluginClientContext) {
   client.addWorkspacePanel({ id: "asks", title: "Asks", icon: "Inbox", context: "workspace", Component: WorkspacePanel });
   client.addScreen({ id: "asks", title: "Asks", Component: GlobalScreen });
+  client.addScreen({ id: "goto", title: "Go to", Component: GoToScreen });
   client.addSidebarHeaderItem({ id: "asks", title: "Asks", Component: SidebarItem });
   client.addCommandCenterItem({
     id: "open-asks",

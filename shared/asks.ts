@@ -103,6 +103,27 @@ export function latestRelays(asks: readonly Pick<Ask, "relayedTo">[]): Record<st
 }
 
 /**
+ * Contract: Return distinct owners of open or in-progress asks in the reader's latest relay, in pointer order, excluding the reader.
+ * Legacy entries without a batch are grouped by relay time.
+ */
+export function goToTargets(asks: readonly Pick<Ask, "ownerAgentId" | "status" | "relayedTo">[], readerAgentId: string): string[] {
+  const latest = latestRelays(asks)[readerAgentId];
+  if (!latest) return [];
+
+  const ordered: { ownerAgentId: string; index: number }[] = [];
+  for (const ask of asks) {
+    if (ask.ownerAgentId === readerAgentId || !OPEN_STATUSES.includes(ask.status)) continue;
+    const entry = ask.relayedTo?.find((entry) => entry.agentId === readerAgentId);
+    if (!entry || entry.batch !== latest.batch || (latest.batch === undefined && entry.at !== latest.at)) continue;
+    ordered.push({ ownerAgentId: ask.ownerAgentId, index: entry.index ?? 0 });
+  }
+  ordered.sort((a, b) => a.index - b.index);
+  const targets = new Set<string>();
+  for (const { ownerAgentId } of ordered) targets.add(ownerAgentId);
+  return [...targets];
+}
+
+/**
  * Keys (`workspaceId/id`) of the popover rows that start expanded: the still-open (open or in-progress) asks of the
  * newest relay to this agent, newest first, which is the order the reply pointed at them. Empty when none.
  */
