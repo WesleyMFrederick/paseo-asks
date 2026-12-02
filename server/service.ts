@@ -180,13 +180,13 @@ export class AsksService {
             const auto = patch.status === "open";
             applied = { ...patch, status: "in_progress", autoStatus: auto };
           }
-          const updated = await this.store.update(workspaceId, id, applied);
+          // A side chat changing someone else's ask: the owner hears of it, even when orphaned (held then, shown on the ask).
+          const told = agentId !== ask.ownerAgentId && patch.status && patch.status !== ask.status ? `[asks] ${ask.id} (${ask.title}) marked ${patch.status.replace("_", " ")} in a side chat.` : undefined;
+          const { next: updated } = await this.journaled(ask, told, () => this.store.update(workspaceId, id, applied));
           if (applied.autoStatus && ask.status !== "in_progress") {
             this.flipLog({ at: updated.updatedAt, cause: "owner_call", workspaceId, askId: id, ownerAgentId: ask.ownerAgentId, from: ask.status, to: "in_progress" });
           }
-          if (agentId !== ask.ownerAgentId && !ask.orphaned && patch.status && patch.status !== ask.status) {
-            this.notify(ask, `[asks] ${ask.id} (${ask.title}) marked ${patch.status.replace("_", " ")} in a side chat.`);
-          }
+          if (told) void this.outbox.flush(ask.ownerAgentId);
           return render(updated);
         }
         case "ask_resolve": {
@@ -194,13 +194,11 @@ export class AsksService {
           const ask = this.require(workspaceId, id);
           const label = actionId ? ask.actions.find((action) => action.id === actionId)?.label : undefined;
           const outcome = { actionId, label, note, by: "agent" as const, at: new Date().toISOString() };
-          const resolved = await this.store.update(workspaceId, id, { status: "done", outcome });
-          // A side chat (or any other agent) closing someone else's ask: the owner must hear about it.
-          if (agentId !== ask.ownerAgentId && !ask.orphaned) {
-            const choice = label ? `: ${label}` : "";
-            const summary = note ? ` Summary: ${note}` : "";
-            this.notify(ask, `[asks] ${ask.id} (${ask.title}) resolved in a side chat${choice}.${summary}`);
-          }
+          // A side chat (or any other agent) closing someone else's ask: the owner must hear about it, even when orphaned.
+          const told =
+            agentId !== ask.ownerAgentId ? `[asks] ${ask.id} (${ask.title}) resolved in a side chat${label ? `: ${label}` : ""}.${note ? ` Summary: ${note}` : ""}` : undefined;
+          const { next: resolved } = await this.journaled(ask, told, () => this.store.update(workspaceId, id, { status: "done", outcome }));
+          if (told) void this.outbox.flush(ask.ownerAgentId);
           return render(resolved);
         }
         case "ask_list": {
@@ -275,26 +273,33 @@ export class AsksService {
         message = `${head} reply from the human: "${note}". Update or resolve ${ask.id} accordingly.`;
         break;
     }
-    // The answer is on disk before the ask changes: a stop between the two may send an answer to a press whose ask
-    // write was lost (at least once), never the reverse. It is staged (no flush takes it) until the write succeeds; a
-    // failed write, such as a refused second send, takes it back out.
-    const queued = this.outbox.enqueue({ agentId: ask.ownerAgentId, workspaceId: ask.workspaceId, askId: ask.id, text: message }, { staged: true });
-    let next: Ask;
-    try {
-      next = await write();
-    } catch (error) {
-      this.outbox.remove(queued.id);
-      throw error;
-    }
-    this.outbox.release(queued.id);
+    const { next, queued } = await this.journaled(ask, message, write);
     // A human action is the only thing that may resume a paused owner, and only this ask's owner.
     // One flush only, and at most ACT_DEADLINE_MS of it: a slow resume must not outlast the client's request.
     const finished = await finishedWithin(this.outbox.flush(ask.ownerAgentId, { wake: true }), ACT_DEADLINE_MS);
     const stored = this.store.get(ask.workspaceId, ask.id) ?? next;
     if (!finished) return { ask: stored, delivery: "queued" };
-    const entry = this.outbox.get(queued.id);
+    const entry = this.outbox.get(queued!.id); // set: act() always has a message
     const delivery = entry?.state === "sent" ? "sent" : entry?.state === "pending" && !entry.error ? "queued" : "held";
     return { ask: stored, delivery };
+  }
+
+  /**
+   * Writes the ask with the owner's message already on disk: a stop between the two may send a message whose ask write
+   * was lost (at least once), never the reverse. The message is staged (no flush takes it) until the write succeeds; a
+   * failed write, such as a refused second send, takes it back out. With no message, only the write runs.
+   */
+  private async journaled(ask: Ask, text: string | undefined, write: () => Promise<Ask>): Promise<{ next: Ask; queued?: OutboxDelivery }> {
+    if (text === undefined) return { next: await write() };
+    const queued = this.outbox.enqueue({ agentId: ask.ownerAgentId, workspaceId: ask.workspaceId, askId: ask.id, text }, { staged: true });
+    try {
+      const next = await write();
+      this.outbox.release(queued.id);
+      return { next, queued };
+    } catch (error) {
+      this.outbox.remove(queued.id);
+      throw error;
+    }
   }
 
   /** Queue a message for the ask's owner; it goes out once the owner is between turns. */

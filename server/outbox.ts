@@ -17,7 +17,8 @@ export interface Delivery {
   orphaned?: boolean;
   /**
    * A resume of its owner started and did not succeed (it failed, possibly halfway, or the plugin stopped mid-resume):
-   * never sent until a later wake succeeds or the governor verifies a resume. Saved before the resume command runs.
+   * neither it nor any other message to that owner is sent until a later wake succeeds or the governor verifies a
+   * resume. Saved before the resume command runs.
    */
   unverified?: boolean;
   /** When the latest resume started; a governor `resumed` row after it clears `unverified`. */
@@ -234,14 +235,19 @@ export class Outbox {
           continue;
         }
         for (const entry of batch) this.trust(entry);
-      } else if (batch.some((entry) => entry.unverified)) {
-        // Resumed by hand: the governor appends a `resumed` row only after its checks pass.
-        const since = batch.map((entry) => entry.wakeStartedAt ?? "").sort().at(-1) ?? "";
-        if (!since || !(await this.courier.verified?.(target, since))) {
-          await this.hold(batch, `an earlier resume failed; run agent-governor resume ${target} by hand`, false);
-          continue;
+      } else {
+        // Trust covers the owner, not one batch: a new answer must not reach a thread an earlier resume left
+        // unverified, even when the timer's flush sees only that answer. Resumed by hand: the governor appends a
+        // `resumed` row only after its checks pass.
+        const unverified = this.entries.filter((entry) => entry.agentId === target && (entry.state === "pending" || entry.state === "held") && entry.unverified);
+        if (unverified.length) {
+          const since = unverified.map((entry) => entry.wakeStartedAt ?? "").sort().at(-1) ?? "";
+          if (!since || !(await this.courier.verified?.(target, since))) {
+            await this.hold(batch, `an earlier resume failed; run agent-governor resume ${target} by hand`, false);
+            continue;
+          }
+          for (const entry of unverified) this.trust(entry);
         }
-        for (const entry of batch) this.trust(entry);
       }
       try {
         // The delivery id lets the thread spot a repeat: delivery is at least once (a lost acknowledgement re-sends).

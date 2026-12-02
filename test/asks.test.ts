@@ -1,4 +1,4 @@
-import { appendFileSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
@@ -494,6 +494,80 @@ describe("asks", () => {
         // Then
         expect(courier.sent).toHaveLength(1);
         expect(store.get(WS, "A1")?.orphaned).toBeUndefined();
+      });
+
+      it("(1) Given an orphaned open ask, When a side chat resolves it, Then the decision is queued for the owner and the closed ask shows it undelivered", async () => {
+        // Given
+        await service.callTool(AGENT, "ask_create", question);
+        await store.update(WS, "A1", { orphaned: true }, { touch: false });
+        courier.states.set(AGENT, "gone");
+        const sideChat = new AsksService(store, outbox, async () => WS);
+        // When
+        await sideChat.callTool("side-chat", "ask_resolve", { id: "A1", note: "eu-central" });
+        await outbox.flush();
+        // Then
+        expect(outbox.held(AGENT)).toEqual([expect.objectContaining({ askId: "A1", text: expect.stringContaining("resolved in a side chat") })]);
+        const ask = store.get(WS, "A1")!;
+        expect(ask.status).toBe("done");
+        expect(ask.undelivered?.messages).toEqual([{ id: expect.any(String), text: expect.stringContaining("Summary: eu-central") }]);
+        expect(stillListed(ask)).toBe(true);
+      });
+
+      it.each([
+        ["resolves", "ask_resolve", { id: "A1", note: "eu-central" }],
+        ["changes the status of", "ask_update", { id: "A1", status: "dropped" }],
+      ])("(2) Given a side chat that %s an ask, When the ask is written, Then the owner's message is already in the outbox on disk", async (_label, tool, args) => {
+        // Given
+        await service.callTool(AGENT, "ask_create", question);
+        courier.states.set(AGENT, "running");
+        const update = store.update.bind(store);
+        let queuedFirst: boolean | undefined;
+        vi.spyOn(store, "update").mockImplementation(async (...updateArgs) => {
+          queuedFirst ??= existsSync(join(dir, "outbox.json")) && outboxFile().some((entry) => entry.askId === "A1");
+          return update(...updateArgs);
+        });
+        // When
+        const result = await new AsksService(store, outbox, async () => WS).callTool("side-chat", tool, args);
+        // Then
+        expect(result.isError).toBeUndefined();
+        expect(queuedFirst).toBe(true);
+        expect(outbox.pending(AGENT)).toHaveLength(1);
+      });
+
+      it("(2) Given a side chat's ask write fails, When it resolves the ask, Then the call fails and nothing is queued", async () => {
+        // Given
+        await service.callTool(AGENT, "ask_create", question);
+        vi.spyOn(store, "update").mockRejectedValue(new Error("disk full"));
+        // When
+        const result = await new AsksService(store, outbox, async () => WS).callTool("side-chat", "ask_resolve", { id: "A1" });
+        // Then
+        expect(result).toEqual({ text: "disk full", isError: true });
+        expect(outbox.pending()).toEqual([]);
+      });
+
+      it("(4) Given a held unverified answer and a new pending one for the same idle owner, When the timer flushes, Then neither is sent until the governor verifies a resume", async () => {
+        // Given
+        const restoreList = join(dir, "agent-hydration.jsonl");
+        courier.verified = governorVerified({ restoreList, command: ["resume"] });
+        await service.callTool(AGENT, "ask_create", question);
+        courier.states.set(AGENT, "archived");
+        courier.wakes.set(AGENT, { kind: "failed", reason: "resume exited 1: boom" });
+        await service.act({ workspaceId: WS, id: "A1", verb: "reply", note: "eu-central" });
+        courier.states.set(AGENT, "idle");
+        outbox.enqueue({ agentId: AGENT, workspaceId: WS, text: "[asks] B" });
+        // When
+        await outbox.flush();
+        // Then
+        expect(courier.sent).toEqual([]);
+        expect(outbox.held(AGENT).map((entry) => entry.error)).toEqual(["resume exited 1: boom", `an earlier resume failed; run agent-governor resume ${AGENT} by hand`]);
+        // When
+        writeFileSync(restoreList, JSON.stringify({ ts: new Date(Date.now() + 1_000).toISOString(), agentId: AGENT, event: "resumed" }) + "\n");
+        await outbox.flush(AGENT);
+        // Then
+        expect(courier.sent).toHaveLength(1);
+        expect(courier.sent[0]!.text).toContain("eu-central");
+        expect(courier.sent[0]!.text).toContain("[asks] B");
+        expect(outbox.held(AGENT)).toEqual([]);
       });
     });
   });

@@ -41,7 +41,7 @@ The restore-list rule (latest row for the agent is `paused`) lives in the plugin
 - Owner states: `running`, `idle`, `archived` (record with `archivedAt`), `gone` (no record).
 - Archived owner, flushed by a human action (`act()` or `refresh()`, `flush(owner, { wake: true })`): the outbox marks the batch `unverified` with `wakeStartedAt`, saves, then calls `wake`. `woken` → the marks clear and the batch is sent as for an idle owner. `failed` → held at once with the reason (no timer retry), still `unverified`. `not_paused` → no command ran, so the marks go back to what they were; held and the ask orphaned (the existing orphan behavior), with the undelivered answer shown.
 - Archived owner, any other flush (the 20 s timer, turn end, archive event, side-chat notify, reassign): `wake` is never called; held (not orphaned) with "owner is paused; it is woken on your next action on this ask".
-- Unverified entries for an owner that is no longer archived are sent only if the governor's restore list has a `resumed` row newer than `wakeStartedAt` (it writes one only after its checks pass); otherwise held with "an earlier resume failed; run agent-governor resume <id> by hand".
+- Trust covers the owner, not one batch: while any pending or held entry for an owner is `unverified`, every flush (`flush()` or `flush(agentId)`) holds that owner's batch unless the governor's restore list has a `resumed` row newer than the latest `wakeStartedAt` (it writes one only after its checks pass); otherwise held with "an earlier resume failed; run agent-governor resume <id> by hand". A verified resume clears the mark on all of them.
 - Gone owner: held and orphaned, as `not_paused`.
 - Held entries are not retried by the timer (no repeated resume attempts); a flush for that one agent (its turn ends, it is archived, the human acts on its ask again) retries them, and only the human action may wake.
 - When held or pending answers finally go out, the ask's `undelivered` record and `orphaned` flag clear.
@@ -49,11 +49,16 @@ The restore-list rule (latest row for the agent is `paused`) lives in the plugin
 
 ## Delivery contract
 
-- At least once. An answer is never lost silently and never shown as delivered when it was not. `act()` writes the outbox entry (staged: no flush takes it) before the ask write; a failed ask write removes it, a successful one releases it. A crash in between leaves a pending entry that a restart sends.
-- Duplicates are possible after a crash between a send and its record, or a lost acknowledgement. Known limit, no fix: Paseo has no idempotent send.
-- Every sent line ends with ` (delivery <id>)` after the `[asks] <ask id>` head, so the thread can see a repeat. The suffix is added at send time, not stored, so `message()` dedupe still matches stored text.
+- At least once. An answer is never lost silently and never shown as delivered when it was not. `act()` and a side chat's `ask_resolve` or status change (`ask_update`) write the outbox entry (staged: no flush takes it) before the ask write; a failed ask write removes it, a successful one releases it. A crash in between leaves a pending entry that a restart sends.
+- A side chat's decision is queued even when the ask is orphaned: no wake (not a human action); the flush holds it and the ask shows it undelivered.
+- Every sent line ends with ` (delivery <id>)`; lines about one ask also start `[asks] <ask id>`, so the thread can see a repeat. The suffix is added at send time, not stored, so `message()` dedupe still matches stored text.
 - Only a human action wakes, at most one owner per action (the acted-on ask's owner).
 - At start, `reconcile()` replays `delivered` for sent entries and `held` for held entries and pending entries with an error, so each ask's record matches the outbox.
+
+### Known limits
+
+- Duplicates are possible after a crash between a send and its record, or a lost acknowledgement. No fix: Paseo has no idempotent send.
+- Unarchive race: the outbox reads the owner's state, then sends in a separate call. If `agent-governor pause` archives the owner inside that window (usually milliseconds, between the state lookup and Paseo handling the send), Paseo's send unarchives it by default, so a non-human flush (timer, side chat) can wake that thread without a governor resume or verification. Effect: one paused thread is woken and gets the message; no answer is lost. A fix needs a Paseo send that refuses archived agents; tracked as W1138.
 
 ## Hypothesis and falsify-by
 

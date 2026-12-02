@@ -60,17 +60,21 @@ Configure it with `wake.json` in the data folder (`~/.paseo/plugin-data/asks/wak
 ```
 
 - A zero exit means the owner is back: the answer is sent.
-- A resume that does not succeed holds the answer at once, with the reason on the ask; it is not retried on a timer. The answer is marked unverified on disk before the command runs, because a resume can fail halfway (the thread imported, then a check failed) or the plugin can stop mid-resume. An unverified answer is never sent to that thread unless a later resume is confirmed: a resume by the plugin that succeeds, or a `resumed` row in the restore list newer than the resume's start (the governor writes it only after its checks pass). If the thread is no longer archived and no such row exists, the ask says to run `agent-governor resume <id>` by hand; the answer goes out on the next flush for that agent after the resume succeeds.
+- A resume that does not succeed holds the answer at once, with the reason on the ask; it is not retried on a timer. The answer is marked unverified on disk before the command runs, because a resume can fail halfway (the thread imported, then a check failed) or the plugin can stop mid-resume. While any answer to that thread is unverified, nothing is sent to it (a newer answer is held too) unless a later resume is confirmed: a resume by the plugin that succeeds, or a `resumed` row in the restore list newer than the resume's start (the governor writes it only after its checks pass). If the thread is no longer archived and no such row exists, the ask says to run `agent-governor resume <id>` by hand; the answers go out on the next flush for that agent after the resume succeeds.
 - A held answer is retried only for that agent: when the human acts on its ask again (the only retry that wakes), its turn ends, or it is archived.
 - When the answer finally goes out, the ask's *not delivered* record and *orphaned* flag clear.
 - A malformed `wake.json` is logged at plugin start, and no owner is woken.
 
 ## Delivery contract
 
-- Delivery is at least once. An answer is never lost silently and never shown as delivered when it was not. It is written to the outbox before the ask changes, so a stop between the two can only send an answer whose ask write was lost, never lose one.
-- An answer can arrive twice: after a crash between a send and its record, or when the send's acknowledgement is lost. This is a known limit with no fix, because Paseo has no idempotent send.
-- Each message line carries the ask id and its delivery id (`[asks] A2 (…) … (delivery <id>)`), so the thread can see a repeat.
+- Delivery is at least once. An answer is never lost silently and never shown as delivered when it was not. It is written to the outbox before the ask changes, for your actions and for a side chat's (a resolve or status change), so a stop between the two can only send an answer whose ask write was lost, never lose one. A side chat's decision on an orphaned ask is queued too: it is held and shown on the ask.
+- Every sent line carries its delivery id (`… (delivery <id>)`), and lines about one ask also carry the ask id (`[asks] A2 (…)`), so the thread can see a repeat.
 - Only a human action wakes a paused owner, and at most one owner per action.
+
+### Known limits
+
+- An answer can arrive twice: after a crash between a send and its record, or when the send's acknowledgement is lost. There is no fix, because Paseo has no idempotent send.
+- Unarchive race: the plugin reads the owner's state, then sends in a separate call. If `agent-governor pause` archives the owner inside that window (usually milliseconds, between the state lookup and Paseo handling the send), Paseo's send unarchives it by default, so a flush that is not a human action (the timer, a side chat) can wake that thread without a governor resume or its checks. Effect: one paused thread is woken and gets the message; no answer is lost. A fix needs a Paseo send that refuses archived agents; tracked as work item W1138.
 
 ## Status follows the owner
 
