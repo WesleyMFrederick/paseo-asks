@@ -95,7 +95,8 @@ describe("refresh", () => {
   const setup = (state: AgentState) => {
     const dir = mkdtempSync(join(tmpdir(), "asks-"));
     const sent: string[] = [];
-    const courier: Courier = { state: async () => state, send: async (_agent, text) => void sent.push(text), wake: async () => ({ kind: "not_paused", reason: "not paused" }) };
+    // The per-message "(delivery <id>)" suffix is covered in asks.test.ts.
+    const courier: Courier = { state: async () => state, send: async (_agent, text) => void sent.push(text.replace(/ \(delivery [^)]+\)$/gm, "")), wake: async () => ({ kind: "not_paused", reason: "not paused" }) };
     const outbox = new Outbox(dir, courier);
     return { sent, outbox, service: new AsksService(new AskStore(dir), outbox, async () => "wks_1") };
   };

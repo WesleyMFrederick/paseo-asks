@@ -39,7 +39,7 @@ agent ──stdio MCP──▶ bridge.mjs ──HTTP 127.0.0.1──▶ plugin s
 - Every agent created after the plugin is installed gets an `asks` MCP server with `ask_create`, `ask_update`, `ask_resolve` and `ask_list`. Its instructions tell the agent when to use them, so no `CLAUDE.md` edit is needed.
 - Agents sometimes ask in chat and skip `ask_create`. When a turn ends on a question, uses no asks tool and names no ask id, the plugin sends one `[asks]` reminder. A reply that re-shows a decision card an open ask already records (the reply names a `decision-…` id found in that ask, or quotes that ask's title) is not reminded. Its answer is never reminded again, and side chats are never reminded.
 - Answers are written to an on-disk outbox first. They're sent only when the agent is between turns, because a prompt sent mid-turn interrupts it, and several answers are batched into one message. A plugin restart loses nothing: at start the plugin replays each saved answer's delivery state onto its ask.
-- If the agent that raised an ask is archived, the plugin tries to wake it before sending (see "Paused owners" below). An answer it cannot deliver is never dropped: it stays in the outbox and the ask shows it as *not delivered*, with the reason and the text, until it goes out. An owner that cannot be woken (archived but not paused by the governor, or gone) also marks the ask *orphaned*; you can still close it, and the answer is kept on the ask.
+- If the agent that raised an ask is archived, the plugin tries to wake it when you act on that ask (see "Paused owners" below). An answer it cannot deliver is never dropped: it stays in the outbox and the ask shows it as *not delivered*, with the reason and the text, until it goes out. An owner that cannot be woken (archived but not paused by the governor, or gone) also marks the ask *orphaned*; you can still close it, and the answer is kept on the ask.
 - Every Drop, Done, Reply or option press confirms who heard: the agent was told now, will be told when its current turn ends, or the answer is *held*: saved on the ask, not delivered yet, with the reason. A press waits at most 5 s for delivery (a resume can take a minute); past that it reports the answer as queued, and a hold shows on the ask once known. Acting on an ask that is already done or dropped fails with "A2 is already dropped; nothing was changed or sent", so a second press never re-sends. Each press, applied or refused, is one line in `act-log.jsonl` in the data folder.
 - A done or dropped ask stays listed, under **NOT DELIVERED**, while an answer to it has not gone out.
 - A send that fails, or an owner lookup that fails, also shows on the ask with its error. A failed send is retried up to 5 times, then held.
@@ -47,7 +47,9 @@ agent ──stdio MCP──▶ bridge.mjs ──HTTP 127.0.0.1──▶ plugin s
 
 ## Paused owners
 
-A thread the agent governor (`bun run agent-governor pause`, in cc-workflows-plugin) paused is archived in Paseo and has a `paused` row in the governor's restore list. When an answer is due to an archived owner, the plugin runs a resume command for it, but only when that owner's latest restore-list row is `paused`; then it sends the answer as usual. Threads archived for other reasons stay archived.
+A thread the agent governor (`bun run agent-governor pause`, in cc-workflows-plugin) paused is archived in Paseo and has a `paused` row in the governor's restore list. When you act on an ask whose owner is archived, the plugin runs a resume command for that owner, but only when its latest restore-list row is `paused`; then it sends the answer as usual. Threads archived for other reasons stay archived.
+
+Only your action wakes an owner, and one action wakes at most one owner (the ask's): a resume is heavy. The 20 s flush, a turn end, a side chat's message and a reassign never wake anyone; an answer they find for an archived owner is held with "owner is paused; it is woken on your next action on this ask".
 
 Configure it with `wake.json` in the data folder (`~/.paseo/plugin-data/asks/wake.json`). Without the file, no owner is woken. `{agentId}` in `command` is replaced with the owner's id; the command runs without a shell, in `cwd`, for at most `timeoutMs` (default 60000). The governor example:
 
@@ -58,10 +60,17 @@ Configure it with `wake.json` in the data folder (`~/.paseo/plugin-data/asks/wak
 ```
 
 - A zero exit means the owner is back: the answer is sent.
-- A failed resume holds the answer at once, with the reason on the ask; it is not retried on a timer. A resume can fail halfway (the thread imported, then a check failed), so the answer is never sent to that thread unless a later resume is confirmed: a resume by the plugin that succeeds, or a `resumed` row in the restore list newer than the failure (the governor writes it only after its checks pass). If the thread is no longer archived and no such row exists, the ask says to run `agent-governor resume <id>` by hand; the answer goes out on the next flush for that agent after the resume succeeds.
-- A held answer is retried only for that agent: when the human acts on its ask again, its turn ends, or it is archived.
+- A resume that does not succeed holds the answer at once, with the reason on the ask; it is not retried on a timer. The answer is marked unverified on disk before the command runs, because a resume can fail halfway (the thread imported, then a check failed) or the plugin can stop mid-resume. An unverified answer is never sent to that thread unless a later resume is confirmed: a resume by the plugin that succeeds, or a `resumed` row in the restore list newer than the resume's start (the governor writes it only after its checks pass). If the thread is no longer archived and no such row exists, the ask says to run `agent-governor resume <id>` by hand; the answer goes out on the next flush for that agent after the resume succeeds.
+- A held answer is retried only for that agent: when the human acts on its ask again (the only retry that wakes), its turn ends, or it is archived.
 - When the answer finally goes out, the ask's *not delivered* record and *orphaned* flag clear.
 - A malformed `wake.json` is logged at plugin start, and no owner is woken.
+
+## Delivery contract
+
+- Delivery is at least once. An answer is never lost silently and never shown as delivered when it was not. It is written to the outbox before the ask changes, so a stop between the two can only send an answer whose ask write was lost, never lose one.
+- An answer can arrive twice: after a crash between a send and its record, or when the send's acknowledgement is lost. This is a known limit with no fix, because Paseo has no idempotent send.
+- Each message line carries the ask id and its delivery id (`[asks] A2 (…) … (delivery <id>)`), so the thread can see a repeat.
+- Only a human action wakes a paused owner, and at most one owner per action.
 
 ## Status follows the owner
 

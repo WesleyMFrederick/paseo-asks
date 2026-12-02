@@ -15,10 +15,13 @@ export interface Delivery {
   error?: string;
   /** Held because its owner cannot be woken; replayed onto the ask after a restart. */
   orphaned?: boolean;
-  /** A resume of its owner failed, possibly halfway: never sent until a later wake succeeds or the governor verifies a resume. */
+  /**
+   * A resume of its owner started and did not succeed (it failed, possibly halfway, or the plugin stopped mid-resume):
+   * never sent until a later wake succeeds or the governor verifies a resume. Saved before the resume command runs.
+   */
   unverified?: boolean;
-  /** When the latest resume failed; a governor `resumed` row after it clears `unverified`. */
-  failedWakeAt?: string;
+  /** When the latest resume started; a governor `resumed` row after it clears `unverified`. */
+  wakeStartedAt?: string;
 }
 
 /** `archived`: the Paseo record has archivedAt; `gone`: no record. */
@@ -65,6 +68,8 @@ export class Outbox {
   private readonly queued = new Map<string, Promise<void>>();
   private outstanding = 0;
   private seq = 0;
+  /** Saved, but no flush takes them until `release` (or a restart): their ask write has not finished yet. */
+  private readonly staged = new Set<string>();
 
   constructor(
     root: string,
@@ -95,7 +100,8 @@ export class Outbox {
     return this.entries.find((entry) => entry.id === id)?.state;
   }
 
-  enqueue(input: Pick<Delivery, "agentId" | "workspaceId" | "askId" | "text">): Delivery {
+  /** `staged`: kept from flushes until `release` or `remove`, for a message whose ask write follows. */
+  enqueue(input: Pick<Delivery, "agentId" | "workspaceId" | "askId" | "text">, options: { staged?: boolean } = {}): Delivery {
     const delivery: Delivery = {
       ...input,
       id: `${this.now().getTime().toString(36)}-${(this.seq++).toString(36)}`,
@@ -105,23 +111,31 @@ export class Outbox {
     };
     this.entries.push(delivery);
     this.save();
+    if (options.staged) this.staged.add(delivery.id);
     return delivery;
   }
 
+  /** Lets flushes take a staged message: its ask write is done. */
+  release(id: string): void {
+    this.staged.delete(id);
+  }
+
   /**
-   * Delivers what can be delivered now. Calls are serialized so nothing is sent twice, and a call while a flush for
-   * the same agent is queued and not started returns that one. `flush()` takes pending messages only;
-   * `flush(agentId)` also retries that agent's held ones. An archived owner is woken before the send.
+   * Delivers what can be delivered now. Calls are serialized so nothing is sent twice, and a call while a like flush
+   * (same agent, same wake option) is queued and not started returns that one. `flush()` takes pending messages only;
+   * `flush(agentId)` also retries that agent's held ones. Only `wake: true` resumes an archived owner: the resume
+   * command is heavy, so only a human action on one ask (one owner) may run it; any other flush holds the batch.
    */
-  flush(agentId?: string): Promise<void> {
-    const key = agentId ?? "";
+  flush(agentId?: string, options: { wake?: boolean } = {}): Promise<void> {
+    const wake = agentId !== undefined && options.wake === true;
+    const key = `${agentId ?? ""}${wake ? "\0wake" : ""}`;
     const waiting = this.queued.get(key);
     if (waiting) return waiting;
     this.outstanding += 1;
     const run = this.flushing
       .then(() => {
         this.queued.delete(key);
-        return this.flushNow(agentId);
+        return this.flushNow(agentId, wake);
       })
       .catch((error) => console.error("[asks] outbox flush failed", error))
       .finally(() => {
@@ -130,6 +144,13 @@ export class Outbox {
     this.queued.set(key, run);
     this.flushing = run;
     return run;
+  }
+
+  /** Drops a staged message: its ask write failed, so the press it answers did not happen. */
+  remove(id: string): void {
+    if (!this.staged.delete(id)) return;
+    this.entries = this.entries.filter((entry) => entry.id !== id);
+    this.save();
   }
 
   /** A flush is running or queued; the timer skips a tick then rather than queue behind a slow wake. */
@@ -147,7 +168,8 @@ export class Outbox {
         const sent = this.entries.filter((entry) => entry.state === "sent");
         if (sent.length) await this.hooks.delivered?.(sent);
         const groups = new Map<string, Delivery[]>();
-        for (const entry of this.held()) {
+        // Pending with an error: a send or owner lookup failed, which the ask shows as not delivered too.
+        for (const entry of this.entries.filter((entry) => entry.state === "held" || (entry.state === "pending" && entry.error !== undefined))) {
           const key = JSON.stringify([entry.error ?? "", entry.orphaned === true]);
           groups.set(key, [...(groups.get(key) ?? []), entry]);
         }
@@ -159,9 +181,11 @@ export class Outbox {
     return this.flushing;
   }
 
-  private async flushNow(agentId?: string): Promise<void> {
+  private async flushNow(agentId: string | undefined, wake: boolean): Promise<void> {
     const byAgent = new Map<string, Delivery[]>();
-    const due = agentId ? this.entries.filter((entry) => entry.agentId === agentId && (entry.state === "pending" || entry.state === "held")) : this.pending();
+    const due = (agentId ? this.entries.filter((entry) => entry.agentId === agentId && (entry.state === "pending" || entry.state === "held")) : this.pending()).filter(
+      (entry) => !this.staged.has(entry.id),
+    );
     for (const entry of due) {
       byAgent.set(entry.agentId, [...(byAgent.get(entry.agentId) ?? []), entry]);
     }
@@ -183,21 +207,36 @@ export class Outbox {
         continue;
       }
       if (state === "archived") {
+        if (!wake) {
+          await this.hold(batch, "owner is paused; it is woken on your next action on this ask", false);
+          continue;
+        }
+        // Saved before the command runs: if the plugin stops mid-resume, a restart must not trust the thread.
+        const before = batch.map((entry) => ({ unverified: entry.unverified, wakeStartedAt: entry.wakeStartedAt }));
+        const startedAt = this.now().toISOString();
+        for (const entry of batch) Object.assign(entry, { unverified: true, wakeStartedAt: startedAt });
+        this.save();
         const woken = await this.courier.wake(target);
         if (woken.kind === "not_paused") {
+          // No resume command ran, so nothing could be half-done: the marks go back to what they were.
+          batch.forEach((entry, index) => {
+            const prior = before[index]!;
+            if (prior.unverified) Object.assign(entry, prior);
+            else this.trust(entry);
+          });
           await this.hold(batch, woken.reason, true);
           continue;
         }
         if (woken.kind === "failed") {
           // A resume can fail halfway (imported, then a check failed): held at once, sent only after a successful wake
           // or a resume the governor verified.
-          await this.hold(batch, woken.reason, false, this.now().toISOString());
+          await this.hold(batch, woken.reason, false);
           continue;
         }
         for (const entry of batch) this.trust(entry);
       } else if (batch.some((entry) => entry.unverified)) {
         // Resumed by hand: the governor appends a `resumed` row only after its checks pass.
-        const since = batch.map((entry) => entry.failedWakeAt ?? "").sort().at(-1) ?? "";
+        const since = batch.map((entry) => entry.wakeStartedAt ?? "").sort().at(-1) ?? "";
         if (!since || !(await this.courier.verified?.(target, since))) {
           await this.hold(batch, `an earlier resume failed; run agent-governor resume ${target} by hand`, false);
           continue;
@@ -205,7 +244,8 @@ export class Outbox {
         for (const entry of batch) this.trust(entry);
       }
       try {
-        await this.courier.send(target, batch.map((entry) => entry.text).join("\n"), batch[0]!.id);
+        // The delivery id lets the thread spot a repeat: delivery is at least once (a lost acknowledgement re-sends).
+        await this.courier.send(target, batch.map((entry) => `${entry.text} (delivery ${entry.id})`).join("\n"), batch[0]!.id);
         for (const entry of batch) entry.state = "sent";
       } catch (error) {
         const reason = error instanceof Error ? error.message : String(error);
@@ -223,19 +263,16 @@ export class Outbox {
     }
   }
 
-  /** Keeps the batch, undelivered, until a flush for that agent finds it reachable. `failedWakeAt`: a resume just failed. */
-  private async hold(batch: Delivery[], reason: string, orphaned: boolean, failedWakeAt?: string): Promise<void> {
-    for (const entry of batch) {
-      Object.assign(entry, { state: "held", error: reason, orphaned });
-      if (failedWakeAt) Object.assign(entry, { unverified: true, failedWakeAt });
-    }
+  /** Keeps the batch, undelivered, until a flush for that agent finds it reachable. */
+  private async hold(batch: Delivery[], reason: string, orphaned: boolean): Promise<void> {
+    for (const entry of batch) Object.assign(entry, { state: "held", error: reason, orphaned });
     this.save();
     await this.hooks.held?.(batch, { reason, orphaned });
   }
 
   private trust(entry: Delivery): void {
     delete entry.unverified;
-    delete entry.failedWakeAt;
+    delete entry.wakeStartedAt;
   }
 
   private save(): void {

@@ -18,14 +18,17 @@ export function undeliveredHooks(store: AskStore): OutboxHooks {
       }
     },
     // Removes only the delivered messages: an ask can still hold another answer, e.g. one to an owner it moved from.
+    // With none left, the owner was reached, so an orphaned flag (also a legacy one with no record) clears too.
     async delivered(deliveries) {
       for (const delivery of deliveries) {
         if (!delivery.askId) continue;
         const ask = store.get(delivery.workspaceId, delivery.askId);
-        const record = ask?.undelivered;
-        if (!ask || !record?.messages.some((message) => message.id === delivery.id)) continue;
-        const messages = record.messages.filter((message) => message.id !== delivery.id);
-        const patch = messages.length ? { undelivered: { ...record, messages } } : { undelivered: undefined, orphaned: undefined };
+        if (!ask) continue;
+        const record = ask.undelivered;
+        const messages = (record?.messages ?? []).filter((message) => message.id !== delivery.id);
+        if (record && messages.length === record.messages.length && messages.length) continue;
+        if (!record && !ask.orphaned) continue;
+        const patch = messages.length ? { undelivered: { ...record!, messages } } : { undelivered: undefined, orphaned: undefined };
         await store.update(ask.workspaceId, ask.id, patch, { touch: false });
       }
     },

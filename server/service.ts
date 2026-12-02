@@ -243,7 +243,7 @@ export class AsksService {
     const at = new Date().toISOString();
     const head = `[asks] ${ask.id} (${ask.title})`;
     const noted = note ? ` Note from the human: "${note}"` : "";
-    let next: Ask;
+    let write: () => Promise<Ask>;
     let message: string;
     switch (input.verb) {
       case "action": {
@@ -251,34 +251,45 @@ export class AsksService {
         if (!action) throw new Error(`Ask ${ask.id} has no action ${input.actionId}`);
         if (action.kind === "open") throw new Error("Open actions run on the client");
         if (action.kind === "send") {
-          // Checked and claimed under the store lock, so a concurrent second press is refused before anything is queued.
-          next = await this.store.claimSend(ask.workspaceId, ask.id);
+          // Checked and claimed under the store lock, so a concurrent second press is refused and its queued copy removed.
+          write = () => this.store.claimSend(ask.workspaceId, ask.id);
           message = `${head} "${action.label}": ${action.prompt ?? action.label}.${noted} When it is done, call ask_resolve for ${ask.id}.`;
         } else {
           const outcome = { actionId: action.id, label: action.label, note, by: "human" as const, at };
-          next = await this.store.update(ask.workspaceId, ask.id, { status: "done", outcome });
+          write = () => this.store.update(ask.workspaceId, ask.id, { status: "done", outcome });
           message = `${head} resolved: ${action.label}.${noted}`;
         }
         break;
       }
       case "done":
-        next = await this.store.update(ask.workspaceId, ask.id, { status: "done", outcome: { note, by: "human", at } });
+        write = () => this.store.update(ask.workspaceId, ask.id, { status: "done", outcome: { note, by: "human", at } });
         message = `${head} marked done by the human.${noted}`;
         break;
       case "drop":
-        next = await this.store.update(ask.workspaceId, ask.id, { status: "dropped", outcome: { note, by: "human", at } });
+        write = () => this.store.update(ask.workspaceId, ask.id, { status: "dropped", outcome: { note, by: "human", at } });
         message = `${head} dropped by the human; do not pursue it.${noted}`;
         break;
       case "reply":
         if (!note) throw new Error("A reply needs text");
-        next = await this.store.update(ask.workspaceId, ask.id, {});
+        write = () => this.store.update(ask.workspaceId, ask.id, {});
         message = `${head} reply from the human: "${note}". Update or resolve ${ask.id} accordingly.`;
         break;
     }
-    // Always queue: an archived owner the governor paused is woken, and an unreachable one keeps the answer undelivered.
+    // The answer is on disk before the ask changes: a stop between the two may send an answer to a press whose ask
+    // write was lost (at least once), never the reverse. It is staged (no flush takes it) until the write succeeds; a
+    // failed write, such as a refused second send, takes it back out.
+    const queued = this.outbox.enqueue({ agentId: ask.ownerAgentId, workspaceId: ask.workspaceId, askId: ask.id, text: message }, { staged: true });
+    let next: Ask;
+    try {
+      next = await write();
+    } catch (error) {
+      this.outbox.remove(queued.id);
+      throw error;
+    }
+    this.outbox.release(queued.id);
+    // A human action is the only thing that may resume a paused owner, and only this ask's owner.
     // One flush only, and at most ACT_DEADLINE_MS of it: a slow resume must not outlast the client's request.
-    const queued = this.outbox.enqueue({ agentId: ask.ownerAgentId, workspaceId: ask.workspaceId, askId: ask.id, text: message });
-    const finished = await finishedWithin(this.outbox.flush(ask.ownerAgentId), ACT_DEADLINE_MS);
+    const finished = await finishedWithin(this.outbox.flush(ask.ownerAgentId, { wake: true }), ACT_DEADLINE_MS);
     const stored = this.store.get(ask.workspaceId, ask.id) ?? next;
     if (!finished) return { ask: stored, delivery: "queued" };
     const entry = this.outbox.get(queued.id);
@@ -307,7 +318,7 @@ export class AsksService {
     const workspaceId = await this.workspaceOf(agentId);
     if (!workspaceId) throw new Error(`Agent ${agentId} has no workspace`);
     const queued = this.message(agentId, workspaceId, REFRESH);
-    const finished = await finishedWithin(this.outbox.flush(agentId), ACT_DEADLINE_MS);
+    const finished = await finishedWithin(this.outbox.flush(agentId, { wake: true }), ACT_DEADLINE_MS);
     const entry = finished ? this.outbox.get(queued.id) : undefined;
     const held = entry?.state === "held" || (entry?.state === "pending" && entry.error !== undefined);
     return { sent: entry?.state === "sent", ...(held ? { held: true as const } : {}) };
