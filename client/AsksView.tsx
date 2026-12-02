@@ -4,7 +4,7 @@ import { Icon, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/r
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import { actOnAsk, discussAsk, firstExpanded, listAsks, readerAsks, refreshAsks, visibleActions, type Action, type Ask, type PrState } from "../shared/asks";
+import { actOnAsk, discussAsk, firstExpanded, listAsks, OPEN_STATUSES, readerAsks, refreshAsks, visibleActions, type Action, type Ask, type PrState } from "../shared/asks";
 import { Markdown, openLink } from "./Markdown";
 
 export const POLL_MS = 4000;
@@ -59,7 +59,14 @@ export function AsksView({ theme, compact, workspaceId, openAgent }: ViewProps) 
   );
 }
 
-/** The asks list, collapsed rows that open on tap, split into NEEDS YOU and IN PROGRESS. Shared by the panel, the global screen and the pill popover. */
+const SECTIONS: readonly (readonly [string, string, (ask: Ask) => boolean])[] = [
+  ["open", "NEEDS YOU", (ask) => ask.status === "open"],
+  ["in_progress", "IN PROGRESS", (ask) => ask.status === "in_progress"],
+  // Closed asks are listed only while an answer to them is undelivered.
+  ["undelivered", "NOT DELIVERED", (ask) => !OPEN_STATUSES.includes(ask.status) && ask.undelivered !== undefined],
+];
+
+/** The asks list, collapsed rows that open on tap, split into NEEDS YOU, IN PROGRESS and NOT DELIVERED. Shared by the panel, the global screen and the pill popover. */
 function AskSections(props: {
   asks: readonly Ask[];
   styles: Styles;
@@ -75,12 +82,12 @@ function AskSections(props: {
   const expanded = toggled ?? new Set(initialExpanded);
   return (
     <>
-      {(["open", "in_progress"] as const).map((status) => {
-        const rows = asks.filter((ask) => ask.status === status);
+      {SECTIONS.map(([section, title, shows]) => {
+        const rows = asks.filter(shows);
         if (rows.length === 0) return null;
         return (
-          <View key={status} style={styles.section}>
-            <Text style={styles.sectionTitle}>{status === "open" ? "NEEDS YOU" : "IN PROGRESS"}</Text>
+          <View key={section} style={styles.section}>
+            <Text style={styles.sectionTitle}>{title}</Text>
             {rows.map((ask) => {
               const key = `${ask.workspaceId}/${ask.id}`;
               return (
@@ -121,7 +128,10 @@ export function AgentAsks(props: { theme: PluginTheme; compact: boolean; workspa
   const toast = useToast();
   const mutation = useMutation({
     mutationFn: () => refresh({ agentId }),
-    onSuccess: ({ sent }) => toast.show(sent ? "Asked the agent to update its asks." : "The agent will update its asks when its turn ends."),
+    onSuccess: ({ sent, held }) => {
+      if (held) toast.show("Saved, but the agent's thread was not reached. It goes out when the thread is back.", { variant: "warning" });
+      else toast.show(sent ? "Asked the agent to update its asks." : "The agent will update its asks when its turn ends.");
+    },
     onError: (error) => toast.error(error instanceof Error ? error.message : String(error)),
   });
 
@@ -185,6 +195,7 @@ function AskRow(props: {
         <Text style={styles.title}>{ask.title}</Text>
         {ask.pr && <PrBadge pr={ask.pr} styles={styles} />}
         {ask.orphaned && <Text style={styles.orphaned}>orphaned</Text>}
+        {ask.undelivered && <Text style={styles.orphaned}>not delivered</Text>}
         <Text style={styles.age}>{age(ask.updatedAt)}</Text>
       </Pressable>
       {expanded && <AskDetail {...props} />}
@@ -210,12 +221,15 @@ function AskDetail({
   const mutation = useMutation({
     mutationFn: (input: { verb: "action" | "done" | "drop" | "reply"; actionId?: string }) =>
       act({ workspaceId: ask.workspaceId, id: ask.id, note, ...input }),
-    onSuccess: ({ delivery }, { verb }) => {
+    onSuccess: ({ ask: saved, delivery }, { verb }) => {
       setNote("");
       const what = verb === "drop" ? "Dropped" : verb === "done" ? "Closed" : "Sent";
       if (delivery === "sent") toast.show(`${what} ${ask.id}. Its agent has been told.`);
       if (delivery === "queued") toast.show(`${what} ${ask.id}. Its agent is mid-turn and will be told when the turn ends.`);
-      if (delivery === "nobody") toast.show(`${what} ${ask.id}; its agent is gone, so nobody was told.`, { variant: "warning" });
+      if (delivery === "held") {
+        const reason = saved.undelivered?.reason ?? "unknown reason";
+        toast.show(`Saved on ${ask.id}, but its thread was not reached: ${reason}. It goes out when the thread is back.`, { variant: "warning" });
+      }
       void queryClient.invalidateQueries({ queryKey: ["asks"] });
     },
     onError: (error) => {
@@ -236,7 +250,9 @@ function AskDetail({
     if (action.kind === "open" && action.url) return openLink(action.url);
     mutation.mutate({ verb: "action", actionId: action.id });
   };
-  const actions = visibleActions(ask);
+  // A closed ask is listed only while its answer is undelivered; nothing more can be done on it here.
+  const open = OPEN_STATUSES.includes(ask.status);
+  const actions = open ? visibleActions(ask) : [];
 
   return (
     <View style={styles.detail}>
@@ -248,7 +264,15 @@ function AskDetail({
       ))}
       {ask.pr && <PrDetail pr={ask.pr} styles={styles} />}
       {ask.orphaned && (
-        <Text style={styles.orphaned}>The agent that raised this is archived. Closing it here notifies nobody.</Text>
+        <Text style={styles.orphaned}>The agent that raised this is archived and cannot be woken. Answers are kept here, undelivered.</Text>
+      )}
+      {ask.undelivered && (
+        <View style={styles.undelivered}>
+          <Text style={styles.orphaned}>Not delivered yet: {ask.undelivered.reason}</Text>
+          {ask.undelivered.messages.map((message) => (
+            <Text key={message.id} style={styles.undeliveredText}>{message.text}</Text>
+          ))}
+        </View>
       )}
       {actions.length > 0 && (
         <View style={styles.buttons}>
@@ -264,19 +288,25 @@ function AskDetail({
           ))}
         </View>
       )}
-      <TextInput
-        value={note}
-        onChangeText={setNote}
-        placeholder="Note or reply (optional)"
-        placeholderTextColor={styles.placeholder.color}
-        style={styles.input}
-        multiline
-      />
+      {open && (
+        <TextInput
+          value={note}
+          onChangeText={setNote}
+          placeholder="Note or reply (optional)"
+          placeholderTextColor={styles.placeholder.color}
+          style={styles.input}
+          multiline
+        />
+      )}
       <View style={styles.buttons}>
-        <Button styles={styles} label="Reply" disabled={mutation.isPending || !note.trim()} onPress={() => mutation.mutate({ verb: "reply" })} />
-        <Button styles={styles} label="Done" disabled={mutation.isPending} onPress={() => mutation.mutate({ verb: "done" })} />
-        <Button styles={styles} label="Drop" disabled={mutation.isPending} onPress={() => mutation.mutate({ verb: "drop" })} />
-        {!ask.orphaned && (
+        {open && (
+          <>
+            <Button styles={styles} label="Reply" disabled={mutation.isPending || !note.trim()} onPress={() => mutation.mutate({ verb: "reply" })} />
+            <Button styles={styles} label="Done" disabled={mutation.isPending} onPress={() => mutation.mutate({ verb: "done" })} />
+            <Button styles={styles} label="Drop" disabled={mutation.isPending} onPress={() => mutation.mutate({ verb: "drop" })} />
+          </>
+        )}
+        {open && !ask.orphaned && (
           <Button
             styles={styles}
             label={discussion.isPending ? "Opening…" : ask.discussionAgentId ? "Open discussion" : "Discuss"}
@@ -368,6 +398,8 @@ function makeStyles(theme: PluginTheme, compact: boolean) {
     title: { color: colors.foreground, flex: 1, fontSize: 14 },
     age: { color: colors.foregroundMuted, fontSize: 12 },
     orphaned: { color: colors.statusWarning, fontSize: 12 },
+    undelivered: { gap: 4 },
+    undeliveredText: { color: colors.foregroundMuted, fontSize: 12 },
     detail: { paddingHorizontal: compact ? 12 : 10, paddingBottom: 12, gap: 10 },
     link: { color: colors.accent, fontSize: 13 },
     buttons: { flexDirection: "row" as const, flexWrap: "wrap" as const, gap: 8 },

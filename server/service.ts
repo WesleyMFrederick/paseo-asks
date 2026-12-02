@@ -78,7 +78,7 @@ export interface ToolResult {
   isError?: boolean;
 }
 
-export type Delivery = "sent" | "queued" | "nobody";
+export type Delivery = "sent" | "queued" | "held";
 
 export interface ActInput {
   workspaceId: string;
@@ -221,8 +221,8 @@ export class AsksService {
   }
 
   /**
-   * A human disposes of an ask from the UI. Fails on an ask that is already closed. Returns how the
-   * owning agent hears of it: "sent" now, "queued" until its current turn ends, or "nobody" (orphaned).
+   * A human disposes of an ask from the UI. Fails on an ask that is already closed. Returns how the owning agent hears
+   * of it: "sent" now, "queued" until its current turn ends, or "held" (saved on the ask's `undelivered`, not delivered).
    */
   async act(input: ActInput): Promise<{ ask: Ask; delivery: Delivery }> {
     const before = this.store.get(input.workspaceId, input.id);
@@ -275,11 +275,15 @@ export class AsksService {
         message = `${head} reply from the human: "${note}". Update or resolve ${ask.id} accordingly.`;
         break;
     }
-    if (ask.orphaned) return { ask: next, delivery: "nobody" };
-    const sent = this.notify(ask, message);
-    await this.outbox.flush(ask.ownerAgentId);
-    const state = this.outbox.state(sent.id);
-    return { ask: next, delivery: state === "sent" ? "sent" : state === "pending" ? "queued" : "nobody" };
+    // Always queue: an archived owner the governor paused is woken, and an unreachable one keeps the answer undelivered.
+    // One flush only, and at most ACT_DEADLINE_MS of it: a slow resume must not outlast the client's request.
+    const queued = this.outbox.enqueue({ agentId: ask.ownerAgentId, workspaceId: ask.workspaceId, askId: ask.id, text: message });
+    const finished = await finishedWithin(this.outbox.flush(ask.ownerAgentId), ACT_DEADLINE_MS);
+    const stored = this.store.get(ask.workspaceId, ask.id) ?? next;
+    if (!finished) return { ask: stored, delivery: "queued" };
+    const entry = this.outbox.get(queued.id);
+    const delivery = entry?.state === "sent" ? "sent" : entry?.state === "pending" && !entry.error ? "queued" : "held";
+    return { ask: stored, delivery };
   }
 
   /** Queue a message for the ask's owner; it goes out once the owner is between turns. */
@@ -289,19 +293,24 @@ export class AsksService {
     return delivery;
   }
 
-  /** Queue a message about asks in general. The same text already waiting is not queued twice. */
-  message(agentId: string, workspaceId: string, text: string): void {
-    if (this.outbox.pending(agentId).some((entry) => entry.text === text)) return;
-    this.outbox.enqueue({ agentId, workspaceId, text });
+  /** Queue a message about asks in general. The same text already waiting (pending or held) is not queued twice. */
+  message(agentId: string, workspaceId: string, text: string): OutboxDelivery {
+    const waiting = [...this.outbox.pending(agentId), ...this.outbox.held(agentId)].find((entry) => entry.text === text);
+    return waiting ?? this.outbox.enqueue({ agentId, workspaceId, text });
   }
 
-  /** The human asks an agent to bring its asks up to date. Returns whether it went out now or waits for the turn to end. */
-  async refresh(agentId: string): Promise<{ sent: boolean }> {
+  /**
+   * The human asks an agent to bring its asks up to date. `sent` when it went out now; `held` when the agent could not
+   * be reached; neither when it waits for the turn to end (or the delivery outlasted ACT_DEADLINE_MS).
+   */
+  async refresh(agentId: string): Promise<{ sent: boolean; held?: true }> {
     const workspaceId = await this.workspaceOf(agentId);
     if (!workspaceId) throw new Error(`Agent ${agentId} has no workspace`);
-    this.message(agentId, workspaceId, REFRESH);
-    await this.outbox.flush(agentId);
-    return { sent: this.outbox.pending(agentId).length === 0 };
+    const queued = this.message(agentId, workspaceId, REFRESH);
+    const finished = await finishedWithin(this.outbox.flush(agentId), ACT_DEADLINE_MS);
+    const entry = finished ? this.outbox.get(queued.id) : undefined;
+    const held = entry?.state === "held" || (entry?.state === "pending" && entry.error !== undefined);
+    return { sent: entry?.state === "sent", ...(held ? { held: true as const } : {}) };
   }
 
   /**
@@ -399,6 +408,22 @@ export class AsksService {
     const ask = this.store.get(workspaceId, id);
     if (!ask) throw new Error(`No ask ${id} in this workspace`);
     return ask;
+  }
+}
+
+/** How long act and refresh wait for delivery; Paseo gives plugin requests 60 s, and a resume can take that long. */
+export const ACT_DEADLINE_MS = 5_000;
+
+/** True when the work finished within ms; the work keeps running either way. */
+async function finishedWithin(work: Promise<void>, ms: number): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<boolean>((resolve) => {
+    timer = setTimeout(() => resolve(false), ms);
+  });
+  try {
+    return await Promise.race([work.then(() => true), late]);
+  } finally {
+    clearTimeout(timer);
   }
 }
 

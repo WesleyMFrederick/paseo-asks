@@ -16,6 +16,9 @@ const idleCourier: Courier = {
     return "idle";
   },
   async send() {},
+  async wake() {
+    return { kind: "not_paused", reason: "not paused" };
+  },
 };
 
 describe("status follows the owner", () => {
@@ -30,7 +33,7 @@ describe("status follows the owner", () => {
     flips = [];
     const log = (entry: FlipLogEntry) => flips.push(entry);
     runStatus = new RunStatus(store, log);
-    service = new AsksService(store, new Outbox(dir, idleCourier, async () => {}), async () => WS, () => {}, log);
+    service = new AsksService(store, new Outbox(dir, idleCourier, {}), async () => WS, () => {}, log);
   });
 
   const raise = (ownerAgentId: string, title = "Review") =>

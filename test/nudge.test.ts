@@ -95,7 +95,7 @@ describe("refresh", () => {
   const setup = (state: AgentState) => {
     const dir = mkdtempSync(join(tmpdir(), "asks-"));
     const sent: string[] = [];
-    const courier: Courier = { state: async () => state, send: async (_agent, text) => void sent.push(text) };
+    const courier: Courier = { state: async () => state, send: async (_agent, text) => void sent.push(text), wake: async () => ({ kind: "not_paused", reason: "not paused" }) };
     const outbox = new Outbox(dir, courier);
     return { sent, outbox, service: new AsksService(new AskStore(dir), outbox, async () => "wks_1") };
   };
@@ -112,5 +112,16 @@ describe("refresh", () => {
     await service.refresh("agent");
     expect(sent).toEqual([]);
     expect(outbox.pending("agent")).toHaveLength(1);
+  });
+
+  it("Given an agent that is gone, When the human asks for a refresh, Then it is not sent and is reported held", async () => {
+    // Given
+    const { sent, outbox, service } = setup("gone");
+    // When
+    const result = await service.refresh("agent");
+    // Then
+    expect(result).toEqual({ sent: false, held: true });
+    expect(sent).toEqual([]);
+    expect(outbox.held("agent")).toHaveLength(1);
   });
 });

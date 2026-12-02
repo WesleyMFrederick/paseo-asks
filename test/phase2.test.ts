@@ -38,7 +38,7 @@ describe("phase 2", () => {
     const dir = mkdtempSync(join(tmpdir(), "asks-"));
     store = new AskStore(dir);
     sent = [];
-    const courier: Courier = { state: async () => "idle", send: async (_agent, text) => void sent.push(text) };
+    const courier: Courier = { state: async () => "idle", send: async (_agent, text) => void sent.push(text), wake: async () => ({ kind: "not_paused", reason: "not paused" }) };
     outbox = new Outbox(dir, courier);
     service = new AsksService(store, outbox, async () => WS);
   });

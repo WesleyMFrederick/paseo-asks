@@ -1,26 +1,43 @@
-import { mkdtempSync } from "node:fs";
+import { appendFileSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
-import { Outbox, type AgentState, type Courier } from "../server/outbox";
+import { Outbox, type AgentState, type Courier, type WakeResult } from "../server/outbox";
 import { AskAlreadyClosedError, AskOwnerLiveError, AsksService, AskTargetNotLiveError, type ActLogEntry, type AdminLogEntry, type OwnerState as AdminOwnerState } from "../server/service";
 import { AskStore } from "../server/store";
+import { undeliveredHooks } from "../server/undelivered";
+import { governorVerified } from "../server/wake";
 import { RunStatus, type OwnerState } from "../server/run-status";
-import { firstExpanded, goToTargets, latestRelays, OPEN_STATUSES, pillLabel, visibleActions, type Ask } from "../shared/asks";
+import { firstExpanded, goToTargets, latestRelays, OPEN_STATUSES, pillLabel, stillListed, visibleActions, type Ask } from "../shared/asks";
 
 class FakeCourier implements Courier {
   states = new Map<string, AgentState>();
   sent: { agentId: string; text: string; messageId: string }[] = [];
   failNext = false;
+  failAlways = false;
+  stateError: Error | undefined;
+  wakes = new Map<string, WakeResult>();
+  wakeCalls: string[] = [];
+  /** While set, a wake waits for it: a resume that takes a minute. */
+  wakeGate: Promise<void> | undefined;
+  verified?: (agentId: string, since: string) => Promise<boolean>;
   async state(agentId: string) {
+    if (this.stateError) throw this.stateError;
     return this.states.get(agentId) ?? "idle";
   }
   async send(agentId: string, text: string, messageId: string) {
-    if (this.failNext) {
+    if (this.failNext || this.failAlways) {
       this.failNext = false;
       throw new Error("daemon said no");
     }
     this.sent.push({ agentId, text, messageId });
+  }
+  async wake(agentId: string): Promise<WakeResult> {
+    this.wakeCalls.push(agentId);
+    if (this.wakeGate) await this.wakeGate;
+    const result = this.wakes.get(agentId) ?? { kind: "not_paused", reason: "not paused by the governor" };
+    if (result.kind === "woken") this.states.set(agentId, "idle");
+    return result;
   }
 }
 
@@ -38,9 +55,7 @@ describe("asks", () => {
     dir = mkdtempSync(join(tmpdir(), "asks-"));
     store = new AskStore(dir);
     courier = new FakeCourier();
-    outbox = new Outbox(dir, courier, async (deliveries) => {
-      for (const delivery of deliveries) if (delivery.askId) await store.update(delivery.workspaceId, delivery.askId, { orphaned: true });
-    });
+    outbox = new Outbox(dir, courier, undeliveredHooks(store));
     service = new AsksService(store, outbox, async (agentId) => (agentId === AGENT ? WS : null));
   });
 
@@ -132,13 +147,246 @@ describe("asks", () => {
     expect(outbox.pending()).toHaveLength(0);
   });
 
-  it("orphans an open ask whose agent is gone, and stops notifying", async () => {
-    await service.callTool(AGENT, "ask_create", { kind: "question", title: "Which region?" });
-    courier.states.set(AGENT, "gone");
-    await service.act({ workspaceId: WS, id: "A1", verb: "reply", note: "eu-central" });
-    await outbox.flush();
-    expect(store.get(WS, "A1")?.orphaned).toBe(true);
-    expect((await service.act({ workspaceId: WS, id: "A1", verb: "done" })).delivery).toBe("nobody");
+  describe("an owner the governor paused", () => {
+    const question = { kind: "question", title: "Which region?" };
+
+    it("Given a paused owner that wakes, When the human picks an option, Then it is woken once and hears the answer", async () => {
+      // Given
+      await service.callTool(AGENT, "ask_create", decision);
+      courier.states.set(AGENT, "archived");
+      courier.wakes.set(AGENT, { kind: "woken" });
+      // When
+      const { ask, delivery } = await service.act({ workspaceId: WS, id: "A1", verb: "action", actionId: "a2" });
+      // Then
+      expect(courier.wakeCalls).toEqual([AGENT]);
+      expect(courier.sent).toHaveLength(1);
+      expect(courier.sent[0]).toMatchObject({ agentId: AGENT, text: expect.stringContaining("b: squash-only") });
+      expect(delivery).toBe("sent");
+      expect(ask.undelivered).toBeUndefined();
+      expect(store.get(WS, "A1")?.undelivered).toBeUndefined();
+    });
+
+    it("Given a paused owner whose resume fails, When the human replies, Then the reply is held on the ask and kept in the outbox", async () => {
+      // Given
+      await service.callTool(AGENT, "ask_create", question);
+      courier.states.set(AGENT, "archived");
+      courier.wakes.set(AGENT, { kind: "failed", reason: "resume exited 1: ResumeVerifyError: x" });
+      // When
+      const { ask, delivery } = await service.act({ workspaceId: WS, id: "A1", verb: "reply", note: "eu-central" });
+      // Then
+      expect(courier.sent).toEqual([]);
+      expect(delivery).toBe("held");
+      expect(outbox.held(AGENT)).toHaveLength(1);
+      expect(outbox.pending(AGENT)).toHaveLength(0);
+      const stored = store.get(WS, "A1");
+      expect(stored?.undelivered?.reason).toBe("resume exited 1: ResumeVerifyError: x");
+      expect(stored?.undelivered?.messages).toEqual([{ id: expect.any(String), text: expect.stringContaining("eu-central") }]);
+      expect(stored?.orphaned).not.toBe(true);
+      expect(ask.undelivered?.reason).toBe("resume exited 1: ResumeVerifyError: x");
+    });
+
+    it("Given a failed resume, When the timer flushes and the thread later shows idle, Then nothing is sent until a later wake succeeds", async () => {
+      // Given
+      await service.callTool(AGENT, "ask_create", question);
+      courier.states.set(AGENT, "archived");
+      courier.wakes.set(AGENT, { kind: "failed", reason: "resume exited 1: boom" });
+      await service.act({ workspaceId: WS, id: "A1", verb: "reply", note: "eu-central" });
+      // Then: held at once and marked unverified, never retried by the timer's flush
+      expect(outbox.held(AGENT)).toEqual([expect.objectContaining({ unverified: true, error: "resume exited 1: boom", attempts: 0 })]);
+      await outbox.flush();
+      expect(courier.wakeCalls).toHaveLength(1);
+
+      // When: the half-resumed thread shows as idle
+      courier.states.set(AGENT, "idle");
+      await outbox.flush(AGENT);
+      // Then: still not sent; the ask says to resume it by hand
+      expect(courier.sent).toEqual([]);
+      expect(store.get(WS, "A1")?.undelivered?.reason).toBe(`an earlier resume failed; run agent-governor resume ${AGENT} by hand`);
+
+      // When: it is archived again and a wake succeeds
+      courier.states.set(AGENT, "archived");
+      courier.wakes.set(AGENT, { kind: "woken" });
+      await outbox.flush(AGENT);
+      // Then
+      expect(courier.sent).toHaveLength(1);
+      expect(courier.sent[0]!.text).toContain("eu-central");
+      expect(outbox.held(AGENT)).toHaveLength(0);
+      expect(store.get(WS, "A1")?.undelivered).toBeUndefined();
+    });
+
+    it("Given an unverified held answer and a later governor `resumed` row, When the agent's flush runs, Then it is sent and the record cleared", async () => {
+      // Given
+      const restoreList = join(dir, "agent-hydration.jsonl");
+      courier.verified = governorVerified({ restoreList, command: ["resume"] });
+      await service.callTool(AGENT, "ask_create", question);
+      courier.states.set(AGENT, "archived");
+      courier.wakes.set(AGENT, { kind: "failed", reason: "resume exited 1: boom" });
+      await service.act({ workspaceId: WS, id: "A1", verb: "reply", note: "eu-central" });
+      courier.states.set(AGENT, "idle");
+      writeFileSync(restoreList, JSON.stringify({ ts: "2000-01-01T00:00:00.000Z", agentId: AGENT, event: "resumed" }) + "\n");
+      await outbox.flush(AGENT);
+      expect(courier.sent).toEqual([]); // a resumed row older than the failure proves nothing
+      appendFileSync(restoreList, JSON.stringify({ ts: new Date(Date.now() + 1_000).toISOString(), agentId: AGENT, event: "resumed" }) + "\n");
+      // When
+      await outbox.flush(AGENT);
+      // Then
+      expect(courier.sent).toHaveLength(1);
+      expect(courier.sent[0]!.text).toContain("eu-central");
+      expect(outbox.held(AGENT)).toHaveLength(0);
+      expect(store.get(WS, "A1")?.undelivered).toBeUndefined();
+    });
+
+    it("Given a resume that takes longer than 5 s, When the human replies, Then act reports queued, repeated flushes share one, and the answer goes out once woken", async () => {
+      // Given
+      await service.callTool(AGENT, "ask_create", question);
+      courier.states.set(AGENT, "archived");
+      courier.wakes.set(AGENT, { kind: "woken" });
+      let finishWake = () => {};
+      courier.wakeGate = new Promise((resolve) => (finishWake = resolve));
+      vi.useFakeTimers({ toFake: ["setTimeout"] });
+      try {
+        // When
+        const acting = service.act({ workspaceId: WS, id: "A1", verb: "reply", note: "eu-central" });
+        while (courier.wakeCalls.length === 0) await new Promise((resolve) => setImmediate(resolve));
+        // Then: the timer would skip, and further flushes for the agent share one queued run
+        expect(outbox.busy()).toBe(true);
+        const next = outbox.flush(AGENT);
+        expect(outbox.flush(AGENT)).toBe(next);
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect((await acting).delivery).toBe("queued");
+        // When
+        finishWake();
+        await next;
+        // Then
+        expect(courier.wakeCalls).toEqual([AGENT]);
+        expect(courier.sent).toHaveLength(1);
+        expect(outbox.busy()).toBe(false);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    for (const [label, state, wake] of [
+      ["archived but not paused", "archived", { kind: "not_paused", reason: "latest restore event is resumed" }],
+      ["gone", "gone", undefined],
+    ] as const) {
+      it(`Given an owner that is ${label}, When the human replies, Then the ask is orphaned and keeps the reply undelivered`, async () => {
+        // Given
+        await service.callTool(AGENT, "ask_create", question);
+        courier.states.set(AGENT, state);
+        if (wake) courier.wakes.set(AGENT, wake);
+        // When
+        const { ask, delivery } = await service.act({ workspaceId: WS, id: "A1", verb: "reply", note: "eu-central" });
+        await outbox.flush();
+        // Then
+        expect(courier.sent).toEqual([]);
+        expect(delivery).toBe("held");
+        const stored = store.get(WS, "A1");
+        expect(stored?.orphaned).toBe(true);
+        expect(stored?.undelivered?.messages).toEqual([{ id: expect.any(String), text: expect.stringContaining("eu-central") }]);
+        expect(ask.undelivered?.messages).toHaveLength(1);
+      });
+    }
+
+    it("Given the owner lookup throws, When the human replies, Then nothing is sent or woken and the answer stays pending with the error", async () => {
+      // Given
+      await service.callTool(AGENT, "ask_create", question);
+      courier.stateError = new Error("daemon down");
+      // When
+      const { delivery } = await service.act({ workspaceId: WS, id: "A1", verb: "reply", note: "eu-central" });
+      // Then
+      expect(delivery).toBe("held");
+      expect(courier.sent).toEqual([]);
+      expect(courier.wakeCalls).toEqual([]);
+      expect(outbox.pending(AGENT)).toEqual([expect.objectContaining({ attempts: 0, error: "owner lookup failed: daemon down" })]);
+      expect(store.get(WS, "A1")?.undelivered?.reason).toBe("owner lookup failed: daemon down");
+
+      // When
+      courier.stateError = undefined;
+      await outbox.flush();
+      // Then
+      expect(courier.sent).toHaveLength(1);
+      expect(store.get(WS, "A1")?.undelivered).toBeUndefined();
+    });
+
+    it("Given sends keep failing, When flushed 5 times, Then the answer is held (not dropped) with the error on the ask, and sent once sends work", async () => {
+      // Given
+      await service.callTool(AGENT, "ask_create", question);
+      courier.failAlways = true;
+      // When
+      const { delivery } = await service.act({ workspaceId: WS, id: "A1", verb: "reply", note: "eu-central" }); // attempt 1
+      for (let flush = 0; flush < 4; flush += 1) await outbox.flush();
+      // Then
+      expect(delivery).toBe("held");
+      expect(store.get(WS, "A1")?.undelivered?.reason).toBe("daemon said no");
+      expect(outbox.pending(AGENT)).toHaveLength(0);
+      expect(outbox.held(AGENT)).toEqual([expect.objectContaining({ attempts: 5, error: "daemon said no" })]);
+
+      // When
+      courier.failAlways = false;
+      await outbox.flush();
+      // Then: the timer's flush leaves held answers alone
+      expect(courier.sent).toEqual([]);
+      // When
+      await outbox.flush(AGENT);
+      // Then
+      expect(courier.sent).toHaveLength(1);
+      expect(store.get(WS, "A1")?.undelivered).toBeUndefined();
+    });
+
+    it("Given two undelivered answers on one ask, When only one is delivered, Then only that one leaves the record", async () => {
+      // Given
+      await service.callTool(AGENT, "ask_create", question);
+      const hooks = undeliveredHooks(store);
+      const entry = (id: string) => ({ id, agentId: AGENT, workspaceId: WS, askId: "A1", text: `answer ${id}`, createdAt: "", state: "held" as const, attempts: 0 });
+      await hooks.held!([entry("m1"), entry("m2")], { reason: "agent is gone", orphaned: true });
+      // When
+      await hooks.delivered!([entry("m1")]);
+      // Then
+      expect(store.get(WS, "A1")).toMatchObject({ orphaned: true, undelivered: { reason: "agent is gone", messages: [{ id: "m2", text: "answer m2" }] } });
+      // When
+      await hooks.delivered!([entry("m2")]);
+      // Then
+      expect(store.get(WS, "A1")?.undelivered).toBeUndefined();
+      expect(store.get(WS, "A1")?.orphaned).toBeUndefined();
+    });
+
+    it("Given a held answer whose ask lost its record in a crash, When the plugin restarts, Then reconcile restores it", async () => {
+      // Given
+      await service.callTool(AGENT, "ask_create", question);
+      courier.states.set(AGENT, "gone");
+      await service.act({ workspaceId: WS, id: "A1", verb: "reply", note: "eu-central" });
+      await store.update(WS, "A1", { undelivered: undefined, orphaned: undefined }, { touch: false });
+      // When
+      await new Outbox(dir, courier, undeliveredHooks(store)).reconcile();
+      // Then
+      expect(store.get(WS, "A1")).toMatchObject({ orphaned: true, undelivered: { reason: "agent is gone", messages: [{ text: expect.stringContaining("eu-central") }] } });
+    });
+
+    it("Given a sent answer whose ask still shows it undelivered after a crash, When the plugin restarts, Then reconcile clears it", async () => {
+      // Given
+      await service.callTool(AGENT, "ask_create", question);
+      courier.states.set(AGENT, "gone");
+      await service.act({ workspaceId: WS, id: "A1", verb: "reply", note: "eu-central" });
+      courier.states.set(AGENT, "idle");
+      await new Outbox(dir, courier).flush(AGENT); // no hooks: the ask write is lost
+      expect(store.get(WS, "A1")?.undelivered).toBeDefined();
+      // When
+      await new Outbox(dir, courier, undeliveredHooks(store)).reconcile();
+      // Then
+      expect(courier.sent).toHaveLength(1);
+      expect(store.get(WS, "A1")?.undelivered).toBeUndefined();
+    });
+
+    it("Given open, closed and closed-but-undelivered asks, When the open list is built, Then it keeps the open ones and the undelivered closed one", () => {
+      // Given
+      const undelivered = { at: "", reason: "agent is gone", messages: [{ id: "m1", text: "x" }] };
+      // When / Then
+      expect(stillListed({ status: "open" })).toBe(true);
+      expect(stillListed({ status: "in_progress" })).toBe(true);
+      expect(stillListed({ status: "done" })).toBe(false);
+      expect(stillListed({ status: "dropped", undelivered })).toBe(true);
+    });
   });
 
   it("a human drop tells the owner and reports it sent when the owner is idle", async () => {
