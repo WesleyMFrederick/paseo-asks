@@ -56,8 +56,12 @@ export const AskSchema = z.object({
   links: z.array(LinkSchema),
   status: z.enum(ASK_STATUSES),
   outcome: OutcomeSchema.optional(),
-  /** The owning agent is gone; nobody will hear about a resolution. */
+  /** The owning agent is archived but was not paused by the governor, or is gone, so it cannot be woken to hear answers. */
   orphaned: z.boolean().optional(),
+  /** Answers the plugin could not deliver yet; kept until they go out. */
+  undelivered: z
+    .object({ at: z.string(), reason: z.string(), messages: z.array(z.object({ id: z.string(), text: z.string() })) })
+    .optional(),
   /** The plugin set in_progress because the owner is running, so it may set it back to open; a human send or the owner's explicit in_progress clears it. */
   autoStatus: z.boolean().optional(),
   /** Tell the owner when the linked PR changes (merged, closed, checks, review). */
@@ -74,6 +78,11 @@ export const AskSchema = z.object({
 export type Ask = z.infer<typeof AskSchema>;
 
 export const OPEN_STATUSES: readonly Ask["status"][] = ["open", "in_progress"];
+
+/** Asks the open-only list shows: open or in progress, plus closed ones whose answer is not delivered yet. */
+export function stillListed(ask: Pick<Ask, "status" | "undelivered">): boolean {
+  return OPEN_STATUSES.includes(ask.status) || ask.undelivered !== undefined;
+}
 
 /** Actions available in an expanded ask card. */
 export function visibleActions(ask: Pick<Ask, "status" | "autoStatus" | "actions">): Action[] {
@@ -172,8 +181,8 @@ export const actOnAsk = defineRpc({
     actionId: z.string().optional(),
     note: z.string().optional(),
   }),
-  /** How the owning agent hears of it: now, when its current turn ends, or never (orphaned). */
-  output: z.object({ ask: AskSchema, delivery: z.enum(["sent", "queued", "nobody"]) }),
+  /** How the owning agent hears of it: now, when its current turn ends, or held (saved, not delivered yet; see the ask's `undelivered`). */
+  output: z.object({ ask: AskSchema, delivery: z.enum(["sent", "queued", "held"]) }),
 });
 
 /** Open (or reopen) a read-only side chat about one ask. */
@@ -187,7 +196,8 @@ export const discussAsk = defineRpc({
 export const refreshAsks = defineRpc({
   name: "asks.refresh",
   input: z.object({ agentId: z.string() }),
-  output: z.object({ sent: z.boolean() }),
+  /** `held`: saved, but the agent could not be reached. */
+  output: z.object({ sent: z.boolean(), held: z.boolean().optional() }),
 });
 
 const PR_URL = /^https:\/\/github\.com\/[^/]+\/[^/]+\/pull\/\d+/;

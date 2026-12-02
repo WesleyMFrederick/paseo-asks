@@ -78,7 +78,7 @@ export interface ToolResult {
   isError?: boolean;
 }
 
-export type Delivery = "sent" | "queued" | "nobody";
+export type Delivery = "sent" | "queued" | "held";
 
 export interface ActInput {
   workspaceId: string;
@@ -180,12 +180,28 @@ export class AsksService {
             const auto = patch.status === "open";
             applied = { ...patch, status: "in_progress", autoStatus: auto };
           }
-          const updated = await this.store.update(workspaceId, id, applied);
+          // A side chat changing someone else's ask: the owner hears of it, even when orphaned (held then, shown on the ask).
+          // Decided under the store lock against the ask as stored, so concurrent changes (open -> dropped -> open) each
+          // notify; staged on disk before the ask write, released after it, removed if it fails.
+          let told = undefined as OutboxDelivery | undefined; // assigned in the store's lock callback
+          const sideChatChange = (current: Ask, next: Ask) => {
+            if (agentId === current.ownerAgentId || !patch.status || next.status === current.status) return;
+            const text = `[asks] ${current.id} (${current.title}) marked ${next.status.replace("_", " ")} in a side chat.`;
+            told = this.outbox.enqueue({ agentId: current.ownerAgentId, workspaceId: current.workspaceId, askId: current.id, text }, { staged: true });
+          };
+          let updated: Ask;
+          try {
+            updated = await this.store.update(workspaceId, id, applied, { inLock: sideChatChange });
+          } catch (error) {
+            if (told) this.outbox.remove(told.id);
+            throw error;
+          }
           if (applied.autoStatus && ask.status !== "in_progress") {
             this.flipLog({ at: updated.updatedAt, cause: "owner_call", workspaceId, askId: id, ownerAgentId: ask.ownerAgentId, from: ask.status, to: "in_progress" });
           }
-          if (agentId !== ask.ownerAgentId && !ask.orphaned && patch.status && patch.status !== ask.status) {
-            this.notify(ask, `[asks] ${ask.id} (${ask.title}) marked ${patch.status.replace("_", " ")} in a side chat.`);
+          if (told) {
+            this.outbox.release(told.id);
+            void this.outbox.flush(told.agentId);
           }
           return render(updated);
         }
@@ -194,13 +210,11 @@ export class AsksService {
           const ask = this.require(workspaceId, id);
           const label = actionId ? ask.actions.find((action) => action.id === actionId)?.label : undefined;
           const outcome = { actionId, label, note, by: "agent" as const, at: new Date().toISOString() };
-          const resolved = await this.store.update(workspaceId, id, { status: "done", outcome });
-          // A side chat (or any other agent) closing someone else's ask: the owner must hear about it.
-          if (agentId !== ask.ownerAgentId && !ask.orphaned) {
-            const choice = label ? `: ${label}` : "";
-            const summary = note ? ` Summary: ${note}` : "";
-            this.notify(ask, `[asks] ${ask.id} (${ask.title}) resolved in a side chat${choice}.${summary}`);
-          }
+          // A side chat (or any other agent) closing someone else's ask: the owner must hear about it, even when orphaned.
+          const told =
+            agentId !== ask.ownerAgentId ? `[asks] ${ask.id} (${ask.title}) resolved in a side chat${label ? `: ${label}` : ""}.${note ? ` Summary: ${note}` : ""}` : undefined;
+          const { next: resolved } = await this.journaled(ask, told, () => this.store.update(workspaceId, id, { status: "done", outcome }));
+          if (told) void this.outbox.flush(ask.ownerAgentId);
           return render(resolved);
         }
         case "ask_list": {
@@ -221,8 +235,8 @@ export class AsksService {
   }
 
   /**
-   * A human disposes of an ask from the UI. Fails on an ask that is already closed. Returns how the
-   * owning agent hears of it: "sent" now, "queued" until its current turn ends, or "nobody" (orphaned).
+   * A human disposes of an ask from the UI. Fails on an ask that is already closed. Returns how the owning agent hears
+   * of it: "sent" now, "queued" until its current turn ends, or "held" (saved on the ask's `undelivered`, not delivered).
    */
   async act(input: ActInput): Promise<{ ask: Ask; delivery: Delivery }> {
     const before = this.store.get(input.workspaceId, input.id);
@@ -243,7 +257,7 @@ export class AsksService {
     const at = new Date().toISOString();
     const head = `[asks] ${ask.id} (${ask.title})`;
     const noted = note ? ` Note from the human: "${note}"` : "";
-    let next: Ask;
+    let write: () => Promise<Ask>;
     let message: string;
     switch (input.verb) {
       case "action": {
@@ -251,35 +265,57 @@ export class AsksService {
         if (!action) throw new Error(`Ask ${ask.id} has no action ${input.actionId}`);
         if (action.kind === "open") throw new Error("Open actions run on the client");
         if (action.kind === "send") {
-          // Checked and claimed under the store lock, so a concurrent second press is refused before anything is queued.
-          next = await this.store.claimSend(ask.workspaceId, ask.id);
+          // Checked and claimed under the store lock, so a concurrent second press is refused and its queued copy removed.
+          write = () => this.store.claimSend(ask.workspaceId, ask.id);
           message = `${head} "${action.label}": ${action.prompt ?? action.label}.${noted} When it is done, call ask_resolve for ${ask.id}.`;
         } else {
           const outcome = { actionId: action.id, label: action.label, note, by: "human" as const, at };
-          next = await this.store.update(ask.workspaceId, ask.id, { status: "done", outcome });
+          write = () => this.store.update(ask.workspaceId, ask.id, { status: "done", outcome });
           message = `${head} resolved: ${action.label}.${noted}`;
         }
         break;
       }
       case "done":
-        next = await this.store.update(ask.workspaceId, ask.id, { status: "done", outcome: { note, by: "human", at } });
+        write = () => this.store.update(ask.workspaceId, ask.id, { status: "done", outcome: { note, by: "human", at } });
         message = `${head} marked done by the human.${noted}`;
         break;
       case "drop":
-        next = await this.store.update(ask.workspaceId, ask.id, { status: "dropped", outcome: { note, by: "human", at } });
+        write = () => this.store.update(ask.workspaceId, ask.id, { status: "dropped", outcome: { note, by: "human", at } });
         message = `${head} dropped by the human; do not pursue it.${noted}`;
         break;
       case "reply":
         if (!note) throw new Error("A reply needs text");
-        next = await this.store.update(ask.workspaceId, ask.id, {});
+        write = () => this.store.update(ask.workspaceId, ask.id, {});
         message = `${head} reply from the human: "${note}". Update or resolve ${ask.id} accordingly.`;
         break;
     }
-    if (ask.orphaned) return { ask: next, delivery: "nobody" };
-    const sent = this.notify(ask, message);
-    await this.outbox.flush(ask.ownerAgentId);
-    const state = this.outbox.state(sent.id);
-    return { ask: next, delivery: state === "sent" ? "sent" : state === "pending" ? "queued" : "nobody" };
+    const { next, queued } = await this.journaled(ask, message, write);
+    // A human action is the only thing that may resume a paused owner, and only this ask's owner.
+    // One flush only, and at most ACT_DEADLINE_MS of it: a slow resume must not outlast the client's request.
+    const finished = await finishedWithin(this.outbox.flush(ask.ownerAgentId, { wake: true }), ACT_DEADLINE_MS);
+    const stored = this.store.get(ask.workspaceId, ask.id) ?? next;
+    if (!finished) return { ask: stored, delivery: "queued" };
+    const entry = this.outbox.get(queued!.id); // set: act() always has a message
+    const delivery = entry?.state === "sent" ? "sent" : entry?.state === "pending" && !entry.error ? "queued" : "held";
+    return { ask: stored, delivery };
+  }
+
+  /**
+   * Writes the ask with the owner's message already on disk: a stop between the two may send a message whose ask write
+   * was lost (at least once), never the reverse. The message is staged (no flush takes it) until the write succeeds; a
+   * failed write, such as a refused second send, takes it back out. With no message, only the write runs.
+   */
+  private async journaled(ask: Ask, text: string | undefined, write: () => Promise<Ask>): Promise<{ next: Ask; queued?: OutboxDelivery }> {
+    if (text === undefined) return { next: await write() };
+    const queued = this.outbox.enqueue({ agentId: ask.ownerAgentId, workspaceId: ask.workspaceId, askId: ask.id, text }, { staged: true });
+    try {
+      const next = await write();
+      this.outbox.release(queued.id);
+      return { next, queued };
+    } catch (error) {
+      this.outbox.remove(queued.id);
+      throw error;
+    }
   }
 
   /** Queue a message for the ask's owner; it goes out once the owner is between turns. */
@@ -289,19 +325,24 @@ export class AsksService {
     return delivery;
   }
 
-  /** Queue a message about asks in general. The same text already waiting is not queued twice. */
-  message(agentId: string, workspaceId: string, text: string): void {
-    if (this.outbox.pending(agentId).some((entry) => entry.text === text)) return;
-    this.outbox.enqueue({ agentId, workspaceId, text });
+  /** Queue a message about asks in general. The same text already waiting (pending or held) is not queued twice. */
+  message(agentId: string, workspaceId: string, text: string): OutboxDelivery {
+    const waiting = [...this.outbox.pending(agentId), ...this.outbox.held(agentId)].find((entry) => entry.text === text);
+    return waiting ?? this.outbox.enqueue({ agentId, workspaceId, text });
   }
 
-  /** The human asks an agent to bring its asks up to date. Returns whether it went out now or waits for the turn to end. */
-  async refresh(agentId: string): Promise<{ sent: boolean }> {
+  /**
+   * The human asks an agent to bring its asks up to date. `sent` when it went out now; `held` when the agent could not
+   * be reached; neither when it waits for the turn to end (or the delivery outlasted ACT_DEADLINE_MS).
+   */
+  async refresh(agentId: string): Promise<{ sent: boolean; held?: true }> {
     const workspaceId = await this.workspaceOf(agentId);
     if (!workspaceId) throw new Error(`Agent ${agentId} has no workspace`);
-    this.message(agentId, workspaceId, REFRESH);
-    await this.outbox.flush(agentId);
-    return { sent: this.outbox.pending(agentId).length === 0 };
+    const queued = this.message(agentId, workspaceId, REFRESH);
+    const finished = await finishedWithin(this.outbox.flush(agentId, { wake: true }), ACT_DEADLINE_MS);
+    const entry = finished ? this.outbox.get(queued.id) : undefined;
+    const held = entry?.state === "held" || (entry?.state === "pending" && entry.error !== undefined);
+    return { sent: entry?.state === "sent", ...(held ? { held: true as const } : {}) };
   }
 
   /**
@@ -399,6 +440,22 @@ export class AsksService {
     const ask = this.store.get(workspaceId, id);
     if (!ask) throw new Error(`No ask ${id} in this workspace`);
     return ask;
+  }
+}
+
+/** How long act and refresh wait for delivery; Paseo gives plugin requests 60 s, and a resume can take that long. */
+export const ACT_DEADLINE_MS = 5_000;
+
+/** True when the work finished within ms; the work keeps running either way. */
+async function finishedWithin(work: Promise<void>, ms: number): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<boolean>((resolve) => {
+    timer = setTimeout(() => resolve(false), ms);
+  });
+  try {
+    return await Promise.race([work.then(() => true), late]);
+  } finally {
+    clearTimeout(timer);
   }
 }
 

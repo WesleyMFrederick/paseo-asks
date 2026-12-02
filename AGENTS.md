@@ -17,6 +17,7 @@ Paseo plugin: agents record what they need from the human (asks) via MCP; Paseo 
 - Plugin server code cannot write settings, so clients poll (`POLL_MS`).
 - Claude plan mode prompts even for `toolPolicy.preapproved` MCP tools; the server auto-allows `mcp__asks__*` via `agent.permission_requested`.
 - Plugin subprocess runs under Paseo's Electron helper: the bridge runs with `ELECTRON_RUN_AS_NODE=1`.
+- An archived owner is woken before a send only through `wake.json` in the data folder (`{ restoreList, command, cwd?, timeoutMs? }`, see README "Paused owners"): its latest restore-list row must be `paused`. Without the file, answers to archived owners are held on the ask (`undelivered`), never dropped.
 
 ## Commands
 

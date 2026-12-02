@@ -1,26 +1,43 @@
-import { mkdtempSync } from "node:fs";
+import { appendFileSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
-import { Outbox, type AgentState, type Courier } from "../server/outbox";
+import { Outbox, type AgentState, type Courier, type WakeResult } from "../server/outbox";
 import { AskAlreadyClosedError, AskOwnerLiveError, AsksService, AskTargetNotLiveError, type ActLogEntry, type AdminLogEntry, type OwnerState as AdminOwnerState } from "../server/service";
 import { AskStore } from "../server/store";
+import { undeliveredHooks } from "../server/undelivered";
+import { governorVerified } from "../server/wake";
 import { RunStatus, type OwnerState } from "../server/run-status";
-import { firstExpanded, goToTargets, latestRelays, OPEN_STATUSES, pillLabel, visibleActions, type Ask } from "../shared/asks";
+import { firstExpanded, goToTargets, latestRelays, OPEN_STATUSES, pillLabel, stillListed, visibleActions, type Ask } from "../shared/asks";
 
 class FakeCourier implements Courier {
   states = new Map<string, AgentState>();
   sent: { agentId: string; text: string; messageId: string }[] = [];
   failNext = false;
+  failAlways = false;
+  stateError: Error | undefined;
+  wakes = new Map<string, WakeResult>();
+  wakeCalls: string[] = [];
+  /** While set, a wake waits for it: a resume that takes a minute. */
+  wakeGate: Promise<void> | undefined;
+  verified?: (agentId: string, since: string) => Promise<boolean>;
   async state(agentId: string) {
+    if (this.stateError) throw this.stateError;
     return this.states.get(agentId) ?? "idle";
   }
   async send(agentId: string, text: string, messageId: string) {
-    if (this.failNext) {
+    if (this.failNext || this.failAlways) {
       this.failNext = false;
       throw new Error("daemon said no");
     }
     this.sent.push({ agentId, text, messageId });
+  }
+  async wake(agentId: string): Promise<WakeResult> {
+    this.wakeCalls.push(agentId);
+    if (this.wakeGate) await this.wakeGate;
+    const result = this.wakes.get(agentId) ?? { kind: "not_paused", reason: "not paused by the governor" };
+    if (result.kind === "woken") this.states.set(agentId, "idle");
+    return result;
   }
 }
 
@@ -38,9 +55,7 @@ describe("asks", () => {
     dir = mkdtempSync(join(tmpdir(), "asks-"));
     store = new AskStore(dir);
     courier = new FakeCourier();
-    outbox = new Outbox(dir, courier, async (deliveries) => {
-      for (const delivery of deliveries) if (delivery.askId) await store.update(delivery.workspaceId, delivery.askId, { orphaned: true });
-    });
+    outbox = new Outbox(dir, courier, undeliveredHooks(store));
     service = new AsksService(store, outbox, async (agentId) => (agentId === AGENT ? WS : null));
   });
 
@@ -81,7 +96,7 @@ describe("asks", () => {
     await outbox.flush(AGENT);
     await outbox.flush(AGENT);
     expect(courier.sent).toHaveLength(1);
-    expect(courier.sent[0]!.text).toBe('[asks] A1 (Squash-only merges?) resolved: b: squash-only. Note from the human: "and update AGENTS.md"');
+    expect(courier.sent[0]!.text).toBe(`[asks] A1 (Squash-only merges?) resolved: b: squash-only. Note from the human: "and update AGENTS.md" (delivery ${courier.sent[0]!.messageId})`);
   });
 
   it("batches several answers into one message", async () => {
@@ -132,13 +147,453 @@ describe("asks", () => {
     expect(outbox.pending()).toHaveLength(0);
   });
 
-  it("orphans an open ask whose agent is gone, and stops notifying", async () => {
-    await service.callTool(AGENT, "ask_create", { kind: "question", title: "Which region?" });
-    courier.states.set(AGENT, "gone");
-    await service.act({ workspaceId: WS, id: "A1", verb: "reply", note: "eu-central" });
-    await outbox.flush();
-    expect(store.get(WS, "A1")?.orphaned).toBe(true);
-    expect((await service.act({ workspaceId: WS, id: "A1", verb: "done" })).delivery).toBe("nobody");
+  describe("an owner the governor paused", () => {
+    const question = { kind: "question", title: "Which region?" };
+
+    it("Given a paused owner that wakes, When the human picks an option, Then it is woken once and hears the answer", async () => {
+      // Given
+      await service.callTool(AGENT, "ask_create", decision);
+      courier.states.set(AGENT, "archived");
+      courier.wakes.set(AGENT, { kind: "woken" });
+      // When
+      const { ask, delivery } = await service.act({ workspaceId: WS, id: "A1", verb: "action", actionId: "a2" });
+      // Then
+      expect(courier.wakeCalls).toEqual([AGENT]);
+      expect(courier.sent).toHaveLength(1);
+      expect(courier.sent[0]).toMatchObject({ agentId: AGENT, text: expect.stringContaining("b: squash-only") });
+      expect(delivery).toBe("sent");
+      expect(ask.undelivered).toBeUndefined();
+      expect(store.get(WS, "A1")?.undelivered).toBeUndefined();
+    });
+
+    it("Given a paused owner whose resume fails, When the human replies, Then the reply is held on the ask and kept in the outbox", async () => {
+      // Given
+      await service.callTool(AGENT, "ask_create", question);
+      courier.states.set(AGENT, "archived");
+      courier.wakes.set(AGENT, { kind: "failed", reason: "resume exited 1: ResumeVerifyError: x" });
+      // When
+      const { ask, delivery } = await service.act({ workspaceId: WS, id: "A1", verb: "reply", note: "eu-central" });
+      // Then
+      expect(courier.sent).toEqual([]);
+      expect(delivery).toBe("held");
+      expect(outbox.held(AGENT)).toHaveLength(1);
+      expect(outbox.pending(AGENT)).toHaveLength(0);
+      const stored = store.get(WS, "A1");
+      expect(stored?.undelivered?.reason).toBe("resume exited 1: ResumeVerifyError: x");
+      expect(stored?.undelivered?.messages).toEqual([{ id: expect.any(String), text: expect.stringContaining("eu-central") }]);
+      expect(stored?.orphaned).not.toBe(true);
+      expect(ask.undelivered?.reason).toBe("resume exited 1: ResumeVerifyError: x");
+    });
+
+    it("Given a failed resume, When the timer flushes and the thread later shows idle, Then nothing is sent until a later wake succeeds", async () => {
+      // Given
+      await service.callTool(AGENT, "ask_create", question);
+      courier.states.set(AGENT, "archived");
+      courier.wakes.set(AGENT, { kind: "failed", reason: "resume exited 1: boom" });
+      await service.act({ workspaceId: WS, id: "A1", verb: "reply", note: "eu-central" });
+      // Then: held at once and marked unverified, never retried by the timer's flush
+      expect(outbox.held(AGENT)).toEqual([expect.objectContaining({ unverified: true, error: "resume exited 1: boom", attempts: 0 })]);
+      await outbox.flush();
+      expect(courier.wakeCalls).toHaveLength(1);
+
+      // When: the half-resumed thread shows as idle
+      courier.states.set(AGENT, "idle");
+      await outbox.flush(AGENT);
+      // Then: still not sent; the ask says to resume it by hand
+      expect(courier.sent).toEqual([]);
+      expect(store.get(WS, "A1")?.undelivered?.reason).toBe(`an earlier resume failed; run agent-governor resume ${AGENT} by hand`);
+
+      // When: it is archived again and a wake succeeds
+      courier.states.set(AGENT, "archived");
+      courier.wakes.set(AGENT, { kind: "woken" });
+      await outbox.flush(AGENT, { wake: true });
+      // Then
+      expect(courier.sent).toHaveLength(1);
+      expect(courier.sent[0]!.text).toContain("eu-central");
+      expect(outbox.held(AGENT)).toHaveLength(0);
+      expect(store.get(WS, "A1")?.undelivered).toBeUndefined();
+    });
+
+    it("Given an unverified held answer and a later governor `resumed` row, When the agent's flush runs, Then it is sent and the record cleared", async () => {
+      // Given
+      const restoreList = join(dir, "agent-hydration.jsonl");
+      courier.verified = governorVerified({ restoreList, command: ["resume"] });
+      await service.callTool(AGENT, "ask_create", question);
+      courier.states.set(AGENT, "archived");
+      courier.wakes.set(AGENT, { kind: "failed", reason: "resume exited 1: boom" });
+      await service.act({ workspaceId: WS, id: "A1", verb: "reply", note: "eu-central" });
+      courier.states.set(AGENT, "idle");
+      writeFileSync(restoreList, JSON.stringify({ ts: "2000-01-01T00:00:00.000Z", agentId: AGENT, event: "resumed" }) + "\n");
+      await outbox.flush(AGENT);
+      expect(courier.sent).toEqual([]); // a resumed row older than the failure proves nothing
+      appendFileSync(restoreList, JSON.stringify({ ts: new Date(Date.now() + 1_000).toISOString(), agentId: AGENT, event: "resumed" }) + "\n");
+      // When
+      await outbox.flush(AGENT);
+      // Then
+      expect(courier.sent).toHaveLength(1);
+      expect(courier.sent[0]!.text).toContain("eu-central");
+      expect(outbox.held(AGENT)).toHaveLength(0);
+      expect(store.get(WS, "A1")?.undelivered).toBeUndefined();
+    });
+
+    it("Given a resume that takes longer than 5 s, When the human replies, Then act reports queued, repeated flushes share one, and the answer goes out once woken", async () => {
+      // Given
+      await service.callTool(AGENT, "ask_create", question);
+      courier.states.set(AGENT, "archived");
+      courier.wakes.set(AGENT, { kind: "woken" });
+      let finishWake = () => {};
+      courier.wakeGate = new Promise((resolve) => (finishWake = resolve));
+      vi.useFakeTimers({ toFake: ["setTimeout"] });
+      try {
+        // When
+        const acting = service.act({ workspaceId: WS, id: "A1", verb: "reply", note: "eu-central" });
+        while (courier.wakeCalls.length === 0) await new Promise((resolve) => setImmediate(resolve));
+        // Then: the timer would skip, and further flushes for the agent share one queued run
+        expect(outbox.busy()).toBe(true);
+        const next = outbox.flush(AGENT);
+        expect(outbox.flush(AGENT)).toBe(next);
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect((await acting).delivery).toBe("queued");
+        // When
+        finishWake();
+        await next;
+        // Then
+        expect(courier.wakeCalls).toEqual([AGENT]);
+        expect(courier.sent).toHaveLength(1);
+        expect(outbox.busy()).toBe(false);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    for (const [label, state, wake] of [
+      ["archived but not paused", "archived", { kind: "not_paused", reason: "latest restore event is resumed" }],
+      ["gone", "gone", undefined],
+    ] as const) {
+      it(`Given an owner that is ${label}, When the human replies, Then the ask is orphaned and keeps the reply undelivered`, async () => {
+        // Given
+        await service.callTool(AGENT, "ask_create", question);
+        courier.states.set(AGENT, state);
+        if (wake) courier.wakes.set(AGENT, wake);
+        // When
+        const { ask, delivery } = await service.act({ workspaceId: WS, id: "A1", verb: "reply", note: "eu-central" });
+        await outbox.flush();
+        // Then
+        expect(courier.sent).toEqual([]);
+        expect(delivery).toBe("held");
+        const stored = store.get(WS, "A1");
+        expect(stored?.orphaned).toBe(true);
+        expect(stored?.undelivered?.messages).toEqual([{ id: expect.any(String), text: expect.stringContaining("eu-central") }]);
+        expect(ask.undelivered?.messages).toHaveLength(1);
+      });
+    }
+
+    it("Given the owner lookup throws, When the human replies, Then nothing is sent or woken and the answer stays pending with the error", async () => {
+      // Given
+      await service.callTool(AGENT, "ask_create", question);
+      courier.stateError = new Error("daemon down");
+      // When
+      const { delivery } = await service.act({ workspaceId: WS, id: "A1", verb: "reply", note: "eu-central" });
+      // Then
+      expect(delivery).toBe("held");
+      expect(courier.sent).toEqual([]);
+      expect(courier.wakeCalls).toEqual([]);
+      expect(outbox.pending(AGENT)).toEqual([expect.objectContaining({ attempts: 0, error: "owner lookup failed: daemon down" })]);
+      expect(store.get(WS, "A1")?.undelivered?.reason).toBe("owner lookup failed: daemon down");
+
+      // When
+      courier.stateError = undefined;
+      await outbox.flush();
+      // Then
+      expect(courier.sent).toHaveLength(1);
+      expect(store.get(WS, "A1")?.undelivered).toBeUndefined();
+    });
+
+    it("Given sends keep failing, When flushed 5 times, Then the answer is held (not dropped) with the error on the ask, and sent once sends work", async () => {
+      // Given
+      await service.callTool(AGENT, "ask_create", question);
+      courier.failAlways = true;
+      // When
+      const { delivery } = await service.act({ workspaceId: WS, id: "A1", verb: "reply", note: "eu-central" }); // attempt 1
+      for (let flush = 0; flush < 4; flush += 1) await outbox.flush();
+      // Then
+      expect(delivery).toBe("held");
+      expect(store.get(WS, "A1")?.undelivered?.reason).toBe("daemon said no");
+      expect(outbox.pending(AGENT)).toHaveLength(0);
+      expect(outbox.held(AGENT)).toEqual([expect.objectContaining({ attempts: 5, error: "daemon said no" })]);
+
+      // When
+      courier.failAlways = false;
+      await outbox.flush();
+      // Then: the timer's flush leaves held answers alone
+      expect(courier.sent).toEqual([]);
+      // When
+      await outbox.flush(AGENT);
+      // Then
+      expect(courier.sent).toHaveLength(1);
+      expect(store.get(WS, "A1")?.undelivered).toBeUndefined();
+    });
+
+    it("Given two undelivered answers on one ask, When only one is delivered, Then only that one leaves the record", async () => {
+      // Given
+      await service.callTool(AGENT, "ask_create", question);
+      const hooks = undeliveredHooks(store);
+      const entry = (id: string) => ({ id, agentId: AGENT, workspaceId: WS, askId: "A1", text: `answer ${id}`, createdAt: "", state: "held" as const, attempts: 0 });
+      await hooks.held!([entry("m1"), entry("m2")], { reason: "agent is gone", orphaned: true });
+      // When
+      await hooks.delivered!([entry("m1")]);
+      // Then
+      expect(store.get(WS, "A1")).toMatchObject({ orphaned: true, undelivered: { reason: "agent is gone", messages: [{ id: "m2", text: "answer m2" }] } });
+      // When
+      await hooks.delivered!([entry("m2")]);
+      // Then
+      expect(store.get(WS, "A1")?.undelivered).toBeUndefined();
+      expect(store.get(WS, "A1")?.orphaned).toBeUndefined();
+    });
+
+    it("Given a held answer whose ask lost its record in a crash, When the plugin restarts, Then reconcile restores it", async () => {
+      // Given
+      await service.callTool(AGENT, "ask_create", question);
+      courier.states.set(AGENT, "gone");
+      await service.act({ workspaceId: WS, id: "A1", verb: "reply", note: "eu-central" });
+      await store.update(WS, "A1", { undelivered: undefined, orphaned: undefined }, { touch: false });
+      // When
+      await new Outbox(dir, courier, undeliveredHooks(store)).reconcile();
+      // Then
+      expect(store.get(WS, "A1")).toMatchObject({ orphaned: true, undelivered: { reason: "agent is gone", messages: [{ text: expect.stringContaining("eu-central") }] } });
+    });
+
+    it("Given a sent answer whose ask still shows it undelivered after a crash, When the plugin restarts, Then reconcile clears it", async () => {
+      // Given
+      await service.callTool(AGENT, "ask_create", question);
+      courier.states.set(AGENT, "gone");
+      await service.act({ workspaceId: WS, id: "A1", verb: "reply", note: "eu-central" });
+      courier.states.set(AGENT, "idle");
+      await new Outbox(dir, courier).flush(AGENT); // no hooks: the ask write is lost
+      expect(store.get(WS, "A1")?.undelivered).toBeDefined();
+      // When
+      await new Outbox(dir, courier, undeliveredHooks(store)).reconcile();
+      // Then
+      expect(courier.sent).toHaveLength(1);
+      expect(store.get(WS, "A1")?.undelivered).toBeUndefined();
+    });
+
+    it("Given open, closed and closed-but-undelivered asks, When the open list is built, Then it keeps the open ones and the undelivered closed one", () => {
+      // Given
+      const undelivered = { at: "", reason: "agent is gone", messages: [{ id: "m1", text: "x" }] };
+      // When / Then
+      expect(stillListed({ status: "open" })).toBe(true);
+      expect(stillListed({ status: "in_progress" })).toBe(true);
+      expect(stillListed({ status: "done" })).toBe(false);
+      expect(stillListed({ status: "dropped", undelivered })).toBe(true);
+    });
+
+    describe("delivery contract: at least once, never lost silently", () => {
+      const outboxFile = () => JSON.parse(readFileSync(join(dir, "outbox.json"), "utf8")) as { id: string; askId?: string; state: string }[];
+
+      it("(a) Given a wake that never returned before the plugin died, When the plugin restarts and the owner shows idle, Then nothing is sent and the answer is held for a manual resume", async () => {
+        // Given
+        await service.callTool(AGENT, "ask_create", question);
+        courier.states.set(AGENT, "archived");
+        courier.wakeGate = new Promise(() => {}); // the resume never returns: the process dies mid-wake
+        outbox.enqueue({ agentId: AGENT, workspaceId: WS, askId: "A1", text: "[asks] A1 reply" });
+        void outbox.flush(AGENT, { wake: true });
+        while (courier.wakeCalls.length === 0) await new Promise((resolve) => setImmediate(resolve));
+        // When
+        courier.states.set(AGENT, "idle");
+        const revived = new Outbox(dir, courier, undeliveredHooks(store));
+        await revived.flush(AGENT);
+        // Then
+        expect(courier.sent).toEqual([]);
+        expect(revived.held(AGENT)).toEqual([expect.objectContaining({ unverified: true, error: `an earlier resume failed; run agent-governor resume ${AGENT} by hand` })]);
+      });
+
+      it("(b) Given a human press, When the ask is written, Then its answer is already in the outbox on disk", async () => {
+        // Given
+        await service.callTool(AGENT, "ask_create", question);
+        courier.states.set(AGENT, "running");
+        const update = store.update.bind(store);
+        let queuedFirst: boolean | undefined;
+        vi.spyOn(store, "update").mockImplementation(async (...args) => {
+          queuedFirst ??= outboxFile().some((entry) => entry.askId === "A1");
+          return update(...args);
+        });
+        // When
+        await service.act({ workspaceId: WS, id: "A1", verb: "done" });
+        // Then
+        expect(queuedFirst).toBe(true);
+      });
+
+      it("(b) Given the ask write fails, When the human presses, Then the press fails and nothing is queued", async () => {
+        // Given
+        await service.callTool(AGENT, "ask_create", question);
+        courier.states.set(AGENT, "running");
+        vi.spyOn(store, "update").mockRejectedValue(new Error("disk full"));
+        // When / Then
+        await expect(service.act({ workspaceId: WS, id: "A1", verb: "done" })).rejects.toThrow("disk full");
+        expect(outbox.pending()).toEqual([]);
+      });
+
+      it("(c) Given a pending answer with an error whose ask lost its record, When the plugin restarts, Then reconcile records it and the closed ask stays listed", async () => {
+        // Given
+        await service.callTool(AGENT, "ask_create", question);
+        courier.stateError = new Error("daemon down");
+        await service.act({ workspaceId: WS, id: "A1", verb: "done" });
+        await store.update(WS, "A1", { undelivered: undefined }, { touch: false });
+        // When
+        await new Outbox(dir, courier, undeliveredHooks(store)).reconcile();
+        // Then
+        const ask = store.get(WS, "A1")!;
+        expect(ask.undelivered?.reason).toBe("owner lookup failed: daemon down");
+        expect(stillListed(ask)).toBe(true);
+      });
+
+      it("(d) Given answers pending for 3 paused owners, When the timer flushes and then the human acts on one ask, Then only that action wakes, and only its owner", async () => {
+        // Given
+        const owners = ["agent-1", "agent-2", "agent-3"];
+        const anyOwner = new AsksService(store, outbox, async () => WS);
+        for (const owner of owners) {
+          await anyOwner.callTool(owner, "ask_create", question);
+          courier.states.set(owner, "running");
+        }
+        for (const id of ["A1", "A2", "A3"]) await anyOwner.act({ workspaceId: WS, id, verb: "reply", note: "eu-central" });
+        for (const owner of owners) {
+          courier.states.set(owner, "archived");
+          courier.wakes.set(owner, { kind: "woken" });
+        }
+        // When
+        await outbox.flush();
+        // Then
+        expect(courier.wakeCalls).toEqual([]);
+        expect(outbox.held().map((entry) => entry.error)).toEqual(Array(3).fill("owner is paused; it is woken on your next action on this ask"));
+        // When
+        const { delivery } = await anyOwner.act({ workspaceId: WS, id: "A2", verb: "reply", note: "us-east" });
+        // Then
+        expect(courier.wakeCalls).toEqual(["agent-2"]);
+        expect(delivery).toBe("sent");
+        expect(courier.sent.map((sent) => sent.agentId)).toEqual(["agent-2"]);
+        expect(outbox.held().map((entry) => entry.agentId)).toEqual(["agent-1", "agent-3"]);
+      });
+
+      it("(e) Given an answer, When it is sent, Then the text carries the ask id and its delivery id", async () => {
+        // Given
+        await service.callTool(AGENT, "ask_create", question);
+        // When
+        await service.act({ workspaceId: WS, id: "A1", verb: "done" });
+        // Then
+        const [entry] = outboxFile();
+        expect(courier.sent[0]!.text).toBe(`[asks] A1 (Which region?) marked done by the human. (delivery ${entry!.id})`);
+      });
+
+      it("Given an ask still flagged orphaned with no undelivered record, When an answer to it is sent, Then the flag clears", async () => {
+        // Given
+        await service.callTool(AGENT, "ask_create", question);
+        await store.update(WS, "A1", { orphaned: true }, { touch: false });
+        // When
+        await service.act({ workspaceId: WS, id: "A1", verb: "reply", note: "eu-central" });
+        // Then
+        expect(courier.sent).toHaveLength(1);
+        expect(store.get(WS, "A1")?.orphaned).toBeUndefined();
+      });
+
+      it("(1) Given an orphaned open ask, When a side chat resolves it, Then the decision is queued for the owner and the closed ask shows it undelivered", async () => {
+        // Given
+        await service.callTool(AGENT, "ask_create", question);
+        await store.update(WS, "A1", { orphaned: true }, { touch: false });
+        courier.states.set(AGENT, "gone");
+        const sideChat = new AsksService(store, outbox, async () => WS);
+        // When
+        await sideChat.callTool("side-chat", "ask_resolve", { id: "A1", note: "eu-central" });
+        await outbox.flush();
+        // Then
+        expect(outbox.held(AGENT)).toEqual([expect.objectContaining({ askId: "A1", text: expect.stringContaining("resolved in a side chat") })]);
+        const ask = store.get(WS, "A1")!;
+        expect(ask.status).toBe("done");
+        expect(ask.undelivered?.messages).toEqual([{ id: expect.any(String), text: expect.stringContaining("Summary: eu-central") }]);
+        expect(stillListed(ask)).toBe(true);
+      });
+
+      it.each([
+        ["resolves", "ask_resolve", { id: "A1", note: "eu-central" }],
+        ["changes the status of", "ask_update", { id: "A1", status: "dropped" }],
+      ])("(2) Given a side chat that %s an ask, When the ask is written, Then the owner's message is already in the outbox on disk", async (_label, tool, args) => {
+        // Given
+        await service.callTool(AGENT, "ask_create", question);
+        courier.states.set(AGENT, "running");
+        // Checked when the store's change returns, just before it writes the workspace file.
+        type Mutate = (ids: readonly string[], change: (files: unknown) => unknown) => Promise<unknown>;
+        const internals = store as unknown as { mutateWorkspaces: Mutate };
+        const mutate = internals.mutateWorkspaces.bind(store);
+        let queuedFirst: boolean | undefined;
+        vi.spyOn(internals, "mutateWorkspaces").mockImplementation((ids, change) =>
+          mutate(ids, (files) => {
+            const result = change(files);
+            queuedFirst ??= existsSync(join(dir, "outbox.json")) && outboxFile().some((entry) => entry.askId === "A1");
+            return result;
+          }),
+        );
+        // When
+        const result = await new AsksService(store, outbox, async () => WS).callTool("side-chat", tool, args);
+        // Then
+        expect(result.isError).toBeUndefined();
+        expect(queuedFirst).toBe(true);
+        expect(outbox.pending(AGENT)).toHaveLength(1);
+      });
+
+      it("Given two side chats changing an ask's status at once (open -> dropped -> open), When both updates land, Then the owner gets both notices", async () => {
+        // Given
+        await service.callTool(AGENT, "ask_create", question);
+        await store.update(WS, "A1", { status: "open" });
+        courier.states.set(AGENT, "running");
+        // When
+        await Promise.all([
+          new AsksService(store, outbox, async () => WS).callTool("side-chat-1", "ask_update", { id: "A1", status: "dropped" }),
+          new AsksService(store, outbox, async () => WS).callTool("side-chat-2", "ask_update", { id: "A1", status: "open" }),
+        ]);
+        // Then
+        expect(store.get(WS, "A1")?.status).toBe("open");
+        expect(outbox.pending(AGENT).map((entry) => entry.text)).toEqual([
+          "[asks] A1 (Which region?) marked dropped in a side chat.",
+          "[asks] A1 (Which region?) marked open in a side chat.",
+        ]);
+      });
+
+      it("(2) Given a side chat's ask write fails, When it resolves the ask, Then the call fails and nothing is queued", async () => {
+        // Given
+        await service.callTool(AGENT, "ask_create", question);
+        vi.spyOn(store, "update").mockRejectedValue(new Error("disk full"));
+        // When
+        const result = await new AsksService(store, outbox, async () => WS).callTool("side-chat", "ask_resolve", { id: "A1" });
+        // Then
+        expect(result).toEqual({ text: "disk full", isError: true });
+        expect(outbox.pending()).toEqual([]);
+      });
+
+      it("(4) Given a held unverified answer and a new pending one for the same idle owner, When the timer flushes, Then neither is sent until the governor verifies a resume", async () => {
+        // Given
+        const restoreList = join(dir, "agent-hydration.jsonl");
+        courier.verified = governorVerified({ restoreList, command: ["resume"] });
+        await service.callTool(AGENT, "ask_create", question);
+        courier.states.set(AGENT, "archived");
+        courier.wakes.set(AGENT, { kind: "failed", reason: "resume exited 1: boom" });
+        await service.act({ workspaceId: WS, id: "A1", verb: "reply", note: "eu-central" });
+        courier.states.set(AGENT, "idle");
+        outbox.enqueue({ agentId: AGENT, workspaceId: WS, text: "[asks] B" });
+        // When
+        await outbox.flush();
+        // Then
+        expect(courier.sent).toEqual([]);
+        expect(outbox.held(AGENT).map((entry) => entry.error)).toEqual(["resume exited 1: boom", `an earlier resume failed; run agent-governor resume ${AGENT} by hand`]);
+        // When
+        writeFileSync(restoreList, JSON.stringify({ ts: new Date(Date.now() + 1_000).toISOString(), agentId: AGENT, event: "resumed" }) + "\n");
+        await outbox.flush(AGENT);
+        // Then
+        expect(courier.sent).toHaveLength(1);
+        expect(courier.sent[0]!.text).toContain("eu-central");
+        expect(courier.sent[0]!.text).toContain("[asks] B");
+        expect(outbox.held(AGENT)).toEqual([]);
+      });
+    });
   });
 
   it("a human drop tells the owner and reports it sent when the owner is idle", async () => {
@@ -147,9 +602,8 @@ describe("asks", () => {
     expect(ask.status).toBe("dropped");
     expect(store.get(WS, "A1")?.status).toBe("dropped");
     expect(delivery).toBe("sent");
-    expect(courier.sent).toEqual([
-      { agentId: AGENT, text: "[asks] A1 (Merge OK waiting) dropped by the human; do not pursue it.", messageId: expect.any(String) },
-    ]);
+    expect(courier.sent).toEqual([{ agentId: AGENT, text: expect.any(String), messageId: expect.any(String) }]);
+    expect(courier.sent[0]!.text).toBe(`[asks] A1 (Merge OK waiting) dropped by the human; do not pursue it. (delivery ${courier.sent[0]!.messageId})`);
   });
 
   it("acting on an ask that is already closed fails loudly and tells nobody again", async () => {

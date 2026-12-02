@@ -2,7 +2,7 @@ import { appendFileSync } from "node:fs";
 import { join } from "node:path";
 import type { PaseoApi } from "@getpaseo/client";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { actOnAsk, CloseInputSchema, discussAsk, latestRelays, listAsks, OPEN_STATUSES, ReassignInputSchema, refreshAsks, RelayInputSchema } from "./shared/asks";
+import { actOnAsk, CloseInputSchema, discussAsk, latestRelays, listAsks, OPEN_STATUSES, ReassignInputSchema, refreshAsks, RelayInputSchema, stillListed } from "./shared/asks";
 import { AgentDirectory } from "./server/agents";
 import { installBridge } from "./server/bridge";
 import { discuss } from "./server/discuss";
@@ -12,6 +12,8 @@ import { listen } from "./server/listener";
 import { NUDGE, shouldNudge } from "./server/nudge";
 import { Outbox, type Courier } from "./server/outbox";
 import { dataDir } from "./server/paths";
+import { undeliveredHooks } from "./server/undelivered";
+import { governorVerified, governorWaker, loadWakeConfig, WakeConfigError, type WakeConfig } from "./server/wake";
 import { RunStatus, type FlipLogEntry } from "./server/run-status";
 import { AskStore } from "./server/store";
 import { AsksService, INSTRUCTIONS, TOOLS, type OwnerState } from "./server/service";
@@ -39,23 +41,32 @@ export default function contribute(server: PluginServerContext) {
     return handle.workspaceId;
   });
   const store = new AskStore(dir);
+  const wakeConfig = ((): WakeConfig | null => {
+    try {
+      return loadWakeConfig(dir);
+    } catch (error) {
+      if (!(error instanceof WakeConfigError)) throw error;
+      console.error("[asks] wake.json is malformed; paused owners will not be woken, and answers to them are held", error);
+      return null;
+    }
+  })();
   const courier: Courier = {
     async state(agentId) {
       const handle = requirePaseo().agents.ref(agentId);
       const found = await handle.refresh();
-      if (!found || handle.archivedAt) return "gone";
+      if (!found) return "gone";
+      if (handle.archivedAt) return "archived";
       return handle.status === "running" || handle.status === "initializing" ? "running" : "idle";
     },
     async send(agentId, text, messageId) {
       await requirePaseo().agents.ref(agentId).send(text, { messageId, activeTurnBehavior: "steer" });
     },
+    wake: governorWaker(wakeConfig),
+    verified: governorVerified(wakeConfig),
   };
-  const outbox = new Outbox(dir, courier, async (deliveries) => {
-    for (const { workspaceId, askId } of deliveries) {
-      const ask = askId ? store.get(workspaceId, askId) : undefined;
-      if (ask && OPEN_STATUSES.includes(ask.status)) await store.update(workspaceId, ask.id, { orphaned: true });
-    }
-  });
+  const outbox = new Outbox(dir, courier, undeliveredHooks(store));
+  // A stop between an outbox write and its ask write would leave the ask's undelivered record stale.
+  void outbox.reconcile();
   // Every human action on an ask, and every admin reassign/close, applied or refused, one JSON line each.
   const actLog = join(dir, "act-log.jsonl");
   // Every automatic open/in_progress flip, one JSON line each.
@@ -122,7 +133,7 @@ export default function contribute(server: PluginServerContext) {
     capture(api);
     const all = store.list(workspaceId);
     const latest = latestRelays(all);
-    const asks = all.filter((ask) => includeClosed || OPEN_STATUSES.includes(ask.status));
+    const asks = all.filter((ask) => includeClosed || stillListed(ask));
     asks.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
     if (workspaceId) return { asks, latestRelays: latest };
     // The global screen has no workspace context, so client state hooks can't resolve names there.
@@ -170,8 +181,17 @@ export default function contribute(server: PluginServerContext) {
     "/close": async (input) => service.close(CloseInputSchema.parse(input)),
   });
   const timer = setInterval(() => {
-    if (paseo && outbox.pending().length) void outbox.flush();
-    if (paseo) runStatus.reconcile(courier.state).catch((error) => console.error("[asks] status reconcile failed", error));
+    // A tick during a running flush (a slow resume) is skipped, not queued behind it.
+    if (paseo && !outbox.busy() && outbox.pending().length) void outbox.flush();
+    // RunStatus has no "archived": an archived owner is not running, which is all reconcile needs.
+    if (paseo) {
+      runStatus
+        .reconcile(async (agentId) => {
+          const state = await courier.state(agentId);
+          return state === "archived" ? "gone" : state;
+        })
+        .catch((error) => console.error("[asks] status reconcile failed", error));
+    }
   }, FLUSH_EVERY_MS);
 
   const prTimer = setInterval(() => void watcher?.refresh(), PR_EVERY_MS);
