@@ -181,12 +181,28 @@ export class AsksService {
             applied = { ...patch, status: "in_progress", autoStatus: auto };
           }
           // A side chat changing someone else's ask: the owner hears of it, even when orphaned (held then, shown on the ask).
-          const told = agentId !== ask.ownerAgentId && patch.status && patch.status !== ask.status ? `[asks] ${ask.id} (${ask.title}) marked ${patch.status.replace("_", " ")} in a side chat.` : undefined;
-          const { next: updated } = await this.journaled(ask, told, () => this.store.update(workspaceId, id, applied));
+          // Decided under the store lock against the ask as stored, so concurrent changes (open -> dropped -> open) each
+          // notify; staged on disk before the ask write, released after it, removed if it fails.
+          let told = undefined as OutboxDelivery | undefined; // assigned in the store's lock callback
+          const sideChatChange = (current: Ask, next: Ask) => {
+            if (agentId === current.ownerAgentId || !patch.status || next.status === current.status) return;
+            const text = `[asks] ${current.id} (${current.title}) marked ${next.status.replace("_", " ")} in a side chat.`;
+            told = this.outbox.enqueue({ agentId: current.ownerAgentId, workspaceId: current.workspaceId, askId: current.id, text }, { staged: true });
+          };
+          let updated: Ask;
+          try {
+            updated = await this.store.update(workspaceId, id, applied, { inLock: sideChatChange });
+          } catch (error) {
+            if (told) this.outbox.remove(told.id);
+            throw error;
+          }
           if (applied.autoStatus && ask.status !== "in_progress") {
             this.flipLog({ at: updated.updatedAt, cause: "owner_call", workspaceId, askId: id, ownerAgentId: ask.ownerAgentId, from: ask.status, to: "in_progress" });
           }
-          if (told) void this.outbox.flush(ask.ownerAgentId);
+          if (told) {
+            this.outbox.release(told.id);
+            void this.outbox.flush(told.agentId);
+          }
           return render(updated);
         }
         case "ask_resolve": {

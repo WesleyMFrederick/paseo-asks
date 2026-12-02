@@ -520,18 +520,42 @@ describe("asks", () => {
         // Given
         await service.callTool(AGENT, "ask_create", question);
         courier.states.set(AGENT, "running");
-        const update = store.update.bind(store);
+        // Checked when the store's change returns, just before it writes the workspace file.
+        type Mutate = (ids: readonly string[], change: (files: unknown) => unknown) => Promise<unknown>;
+        const internals = store as unknown as { mutateWorkspaces: Mutate };
+        const mutate = internals.mutateWorkspaces.bind(store);
         let queuedFirst: boolean | undefined;
-        vi.spyOn(store, "update").mockImplementation(async (...updateArgs) => {
-          queuedFirst ??= existsSync(join(dir, "outbox.json")) && outboxFile().some((entry) => entry.askId === "A1");
-          return update(...updateArgs);
-        });
+        vi.spyOn(internals, "mutateWorkspaces").mockImplementation((ids, change) =>
+          mutate(ids, (files) => {
+            const result = change(files);
+            queuedFirst ??= existsSync(join(dir, "outbox.json")) && outboxFile().some((entry) => entry.askId === "A1");
+            return result;
+          }),
+        );
         // When
         const result = await new AsksService(store, outbox, async () => WS).callTool("side-chat", tool, args);
         // Then
         expect(result.isError).toBeUndefined();
         expect(queuedFirst).toBe(true);
         expect(outbox.pending(AGENT)).toHaveLength(1);
+      });
+
+      it("Given two side chats changing an ask's status at once (open -> dropped -> open), When both updates land, Then the owner gets both notices", async () => {
+        // Given
+        await service.callTool(AGENT, "ask_create", question);
+        await store.update(WS, "A1", { status: "open" });
+        courier.states.set(AGENT, "running");
+        // When
+        await Promise.all([
+          new AsksService(store, outbox, async () => WS).callTool("side-chat-1", "ask_update", { id: "A1", status: "dropped" }),
+          new AsksService(store, outbox, async () => WS).callTool("side-chat-2", "ask_update", { id: "A1", status: "open" }),
+        ]);
+        // Then
+        expect(store.get(WS, "A1")?.status).toBe("open");
+        expect(outbox.pending(AGENT).map((entry) => entry.text)).toEqual([
+          "[asks] A1 (Which region?) marked dropped in a side chat.",
+          "[asks] A1 (Which region?) marked open in a side chat.",
+        ]);
       });
 
       it("(2) Given a side chat's ask write fails, When it resolves the ask, Then the call fails and nothing is queued", async () => {

@@ -68,7 +68,7 @@ Configure it with `wake.json` in the data folder (`~/.paseo/plugin-data/asks/wak
 ## Delivery contract
 
 - Delivery is at least once. An answer is never lost silently and never shown as delivered when it was not. It is written to the outbox before the ask changes, for your actions and for a side chat's (a resolve or status change), so a stop between the two can only send an answer whose ask write was lost, never lose one. A side chat's decision on an orphaned ask is queued too: it is held and shown on the ask.
-- Every sent line carries its delivery id (`… (delivery <id>)`), and lines about one ask also carry the ask id (`[asks] A2 (…)`), so the thread can see a repeat.
+- Every sent message ends with its delivery id (`… (delivery <id>)`), and messages about one ask start with the ask id (`[asks] A2 (…)`), so the thread can see a repeat.
 - Only a human action wakes a paused owner, and at most one owner per action.
 
 ### Known limits

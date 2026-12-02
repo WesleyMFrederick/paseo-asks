@@ -55,8 +55,11 @@ export class AskStore {
     });
   }
 
-  /** `touch: false` for bookkeeping (a PR snapshot, a relay) that should not count as the ask changing. */
-  update(workspaceId: string, id: string, patch: AskPatch, { touch = true } = {}): Promise<Ask> {
+  /**
+   * `touch: false` for bookkeeping (a PR snapshot, a relay) that should not count as the ask changing. `inLock` runs
+   * under the workspace lock, after the change is decided and before the file is written: a throw aborts the write.
+   */
+  update(workspaceId: string, id: string, patch: AskPatch, { touch = true, inLock }: { touch?: boolean; inLock?: (current: Ask, next: Ask) => void } = {}): Promise<Ask> {
     return this.mutate(workspaceId, (file) => {
       const index = file.asks.findIndex((ask) => ask.id === id);
       if (index < 0) throw new Error(`No ask ${id} in this workspace`);
@@ -69,6 +72,7 @@ export class AskStore {
         actions: patch.actions ? withIds(patch.actions) : current.actions,
         updatedAt: touch ? this.now().toISOString() : current.updatedAt,
       };
+      inLock?.(current, next);
       file.asks[index] = next;
       return next;
     });

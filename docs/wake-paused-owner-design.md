@@ -51,7 +51,8 @@ The restore-list rule (latest row for the agent is `paused`) lives in the plugin
 
 - At least once. An answer is never lost silently and never shown as delivered when it was not. `act()` and a side chat's `ask_resolve` or status change (`ask_update`) write the outbox entry (staged: no flush takes it) before the ask write; a failed ask write removes it, a successful one releases it. A crash in between leaves a pending entry that a restart sends.
 - A side chat's decision is queued even when the ask is orphaned: no wake (not a human action); the flush holds it and the ask shows it undelivered.
-- Every sent line ends with ` (delivery <id>)`; lines about one ask also start `[asks] <ask id>`, so the thread can see a repeat. The suffix is added at send time, not stored, so `message()` dedupe still matches stored text.
+- A side chat's status change is decided under the store lock (`AskStore.update`'s `inLock`) against the stored ask, so concurrent changes (open -> dropped -> open) each queue their notice.
+- Every sent message ends with ` (delivery <id>)`; messages about one ask start with `[asks] <ask id>`, so the thread can see a repeat. The suffix is added at send time, not stored, so `message()` dedupe still matches stored text.
 - Only a human action wakes, at most one owner per action (the acted-on ask's owner).
 - At start, `reconcile()` replays `delivered` for sent entries and `held` for held entries and pending entries with an error, so each ask's record matches the outbox.
 
