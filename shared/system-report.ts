@@ -29,6 +29,19 @@ function isInstant(value: string): boolean {
   return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value.slice(0, 10);
 }
 
+/**
+ * Orders two accepted instants. Their fractional seconds may differ in precision (`…:00Z` vs `…:00.100Z`), so plain
+ * string order is wrong; pad both to nanoseconds instead of parsing, which would drop digits past milliseconds.
+ */
+export function compareInstants(a: string, b: string): number {
+  const padded = (value: string) => {
+    const [seconds, fraction = ""] = value.slice(0, -1).split(".");
+    return `${seconds}.${fraction.padEnd(9, "0")}`;
+  };
+  const [left, right] = [padded(a), padded(b)];
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
 const NonEmptyString = z.string().min(1);
 const Count = z.number().int().nonnegative();
 const SchemaVersion = z.literal(1);
@@ -218,15 +231,27 @@ function nextLine(next: NextStep): string {
 }
 
 /**
- * The status view's rows, newest date first. A run report for a repo, mode and date closes that date's alerts,
- * so they leave the view; within one run only its latest report is stored.
+ * The status view's rows, newest date first. A run report for a repo, mode and date closes that date's alerts
+ * detected by the run's latest moment (last progress, else start, else expected time), so they leave the view; an
+ * alert detected later is a new problem and stays. Within one run only its latest report is stored.
  */
 export function statusRows(stored: readonly StoredReport[]): StatusRow[] {
   const reports = stored.map((entry) => entry.report);
   const day = (report: Report) => `${report.repo}:${report.mode}:${report.pacificDate}`;
-  const ranDays = new Set(reports.filter((report) => report.kind === "run").map(day));
+  const ranUntil = new Map<string, string>();
+  for (const report of reports) {
+    if (report.kind !== "run") continue;
+    const latest = report.lastProgressAt ?? report.startedAt ?? report.expectedAt;
+    const known = ranUntil.get(day(report));
+    if (!known || compareInstants(latest, known) > 0) ranUntil.set(day(report), latest);
+  }
+  const closed = (report: Report) => {
+    if (report.kind !== "alert") return false;
+    const until = ranUntil.get(day(report));
+    return until !== undefined && compareInstants(report.detectedAt, until) <= 0;
+  };
   return reports
-    .filter((report) => report.kind === "run" || !ranDays.has(day(report)))
+    .filter((report) => !closed(report))
     .sort((a, b) => b.pacificDate.localeCompare(a.pacificDate) || reportKey(a).localeCompare(reportKey(b)))
     .map((report) => {
       const title = `${report.repo} · ${report.mode} · ${report.pacificDate}`;

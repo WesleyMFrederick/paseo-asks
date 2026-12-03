@@ -88,7 +88,7 @@ curl -s -H "authorization: Bearer $T" -X POST localhost:$P/relay \
 The upstream sync job in cc-workflows-plugin (`src/upstream-sync/`) reports each run and each watchdog alert here, through `POST /system-report` on the same listener and token: `{ "workspaceId": "wks_…", "report": <Report> }`, where `Report` is the job's `RunReport` or `AlertReport` shape (mirrored in `shared/system-report.ts`; change both together). A report that does not decode is refused with HTTP 400 and `SystemReportInvalidError`, for example a run report on the `ask` surface whose next step is not yours.
 
 - One report per run id (the higher `seq` wins) and one per alert key (the later detection wins), so a replayed or late report never overwrites a newer one; the reply says `stored`, `duplicate` or `stale`.
-- The **Upstream sync** workspace panel shows them: expected, start and last-progress times, each stage's outcome, who acts next and the command to run, and that no desktop app was built. A run report for a repo, mode and date clears that date's alerts.
+- The **Upstream sync** workspace panel shows them: expected, start and last-progress times, each stage's outcome, who acts next and the command to run, and that no desktop app was built. A run report for a repo, mode and date clears that date's alerts detected by the run's latest moment (last progress, else start, else expected time); an alert detected later stays.
 - Passive: it shows reports and nothing else. No buttons, no agent is messaged or started, and nothing reaches the Ask list or its count.
 
 ## Develop

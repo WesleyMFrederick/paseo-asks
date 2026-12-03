@@ -208,6 +208,41 @@ describe("POST /system-report", () => {
     expect(statusRows(store.list(WORKSPACE)).map((row) => row.key)).toEqual(["oh-my-pi:live:2026-12-02:1"]);
   });
 
+  it("Given a run report for a date When a stuck-lock alert detected after the run's last progress arrives Then the alert stays in the view", async () => {
+    // Given
+    await post({ workspaceId: WORKSPACE, report: RUN });
+    const alert = {
+      ...ALERT,
+      alertKey: "paseo:live:2026-12-03:stuck-lock",
+      repo: "paseo",
+      pacificDate: "2026-12-03",
+      alertKind: "stuck-lock",
+      detectedAt: "2026-12-03T12:30:00Z",
+    };
+
+    // When
+    const { json } = await post({ workspaceId: WORKSPACE, report: alert });
+
+    // Then
+    expect(json.result).toBe("stored");
+    expect(statusRows(store.list(WORKSPACE)).map((row) => row.key)).toEqual(["paseo:live:2026-12-03:1", alert.alertKey]);
+  });
+
+  it("Given an alert detected at a whole second When the same alert is detected 100 ms later Then the later detection replaces it", async () => {
+    // Given
+    await post({ workspaceId: WORKSPACE, report: { ...ALERT, detectedAt: "2026-12-03T12:00:00Z" } });
+
+    // When
+    const { json } = await post({
+      workspaceId: WORKSPACE,
+      report: { ...ALERT, detectedAt: "2026-12-03T12:00:00.100Z", evidencePath: "/state/receipts/live/oh-my-pi/2026-12-02-b.json" },
+    });
+
+    // Then
+    expect(json.result).toBe("stored");
+    expect(statusRows(store.list(WORKSPACE)).map((row) => row.path)).toEqual(["/state/receipts/live/oh-my-pi/2026-12-02-b.json"]);
+  });
+
   it("Given reports for one workspace When another workspace's view is read Then it shows none of them", async () => {
     // Given
     await post({ workspaceId: WORKSPACE, report: RUN });

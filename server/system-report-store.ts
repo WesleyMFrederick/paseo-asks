@@ -1,7 +1,14 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
-import { reportKey, StoredReportSchema, SystemReportInputSchema, type StoredReport, type SystemReportResult } from "../shared/system-report";
+import {
+  compareInstants,
+  reportKey,
+  StoredReportSchema,
+  SystemReportInputSchema,
+  type StoredReport,
+  type SystemReportResult,
+} from "../shared/system-report";
 import type { Route } from "./listener";
 
 /** A report that does not decode as the upstream sync's `Report`. The listener answers 400; nothing is stored. */
@@ -47,7 +54,7 @@ export class SystemReportStore {
       const older =
         current.kind === "run" && report.kind === "run"
           ? report.seq <= current.seq
-          : current.kind === "alert" && report.kind === "alert" && report.detectedAt < current.detectedAt;
+          : current.kind === "alert" && report.kind === "alert" && compareInstants(report.detectedAt, current.detectedAt) < 0;
       if (older) return { result: "stale", key };
     }
     const entry = { report, receivedAt: this.now().toISOString() };
