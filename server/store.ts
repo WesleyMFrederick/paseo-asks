@@ -8,7 +8,7 @@ interface WorkspaceFile {
   asks: Ask[];
 }
 
-export type NewAsk = Pick<Ask, "workspaceId" | "ownerAgentId" | "kind" | "title" | "body" | "links" | "subscribe" | "heldReview" | "lastCall"> & Partial<Pick<Ask, "status" | "autoStatus">> & {
+export type NewAsk = Pick<Ask, "workspaceId" | "ownerAgentId" | "kind" | "title" | "body" | "links" | "subscribe" | "heldReview" | "lastCall"> & Partial<Pick<Ask, "status" | "autoStatus" | "systemKey">> & {
   actions: Omit<Action, "id">[];
 };
 

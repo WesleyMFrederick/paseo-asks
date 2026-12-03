@@ -637,7 +637,8 @@ function AskDetail({
       const what = verb === "drop" ? "Dropped" : verb === "done" ? "Closed" : "Sent";
       if (delivery === "sent") toast.show(`${what} ${ask.id}. Its agent has been told.`);
       if (delivery === "queued") toast.show(`${what} ${ask.id}. Its agent is mid-turn and will be told when the turn ends.`);
-      if (delivery === "nobody") toast.show(`${what} ${ask.id}; its agent is gone, so nobody was told.`, { variant: "warning" });
+      if (delivery === "nobody" && ask.systemKey) toast.show(`${what} ${ask.id}.`);
+      else if (delivery === "nobody") toast.show(`${what} ${ask.id}; its agent is gone, so nobody was told.`, { variant: "warning" });
       void queryClient.invalidateQueries({ queryKey: ["asks"] });
       asksChanged();
     },
@@ -676,7 +677,7 @@ function AskDetail({
       ? []
       : [{ id: "done", label: "Mark done", icon: "CircleCheck", onSelect: () => mutation.mutate({ verb: "done" }) }]),
     // An ask you already answered has nothing left to settle: only its live discussion reopens.
-    ...(ask.orphaned || !(ask.status === "open" || (ask.status === "in_progress" && ask.autoStatus === true) || ask.discussionAgentId)
+    ...(ask.orphaned || ask.systemKey || !(ask.status === "open" || (ask.status === "in_progress" && ask.autoStatus === true) || ask.discussionAgentId)
       ? []
       : [
           {
@@ -686,7 +687,7 @@ function AskDetail({
             onSelect: () => discussion.mutate(),
           },
         ]),
-    ...(openAgent && ask.ownerAgentId !== viewingAgentId
+    ...(openAgent && !ask.systemKey && ask.ownerAgentId !== viewingAgentId
       ? [{ id: "chat", label: "Show in chat", icon: "MessageSquare", onSelect: () => showInChat(openAgent) }]
       : []),
     ...(closed
@@ -764,7 +765,8 @@ function AskDetail({
           {menu}
         </View>
       )}
-      {!closed && <View style={styles.replyRow}>
+      {/* The upstream sync reads no replies: its asks close by a report, Mark done or Drop. */}
+      {!closed && !ask.systemKey && <View style={styles.replyRow}>
         <View style={styles.replyField}>
           <TextInput
             value={note}
@@ -800,7 +802,7 @@ function AskDetail({
         </View>
         {actions.length === 0 && menu}
       </View>}
-      {closed && actions.length === 0 && menu}
+      {(closed || !!ask.systemKey) && actions.length === 0 && menu}
     </View>
   );
 }
@@ -820,13 +822,14 @@ function DiscussedIn({ ask, styles, open }: { ask: Ask; styles: Styles; open?: (
 function OutcomeLine({ ask, styles }: { ask: Ask; styles: Styles }) {
   const { outcome } = ask;
   if (!outcome) return null;
-  const who = outcome.by === "human" ? "You" : "The agent";
+  const [who, by] =
+    outcome.by === "human" ? ["You", "you"] : outcome.by === "system" ? ["The upstream sync", "the upstream sync"] : ["The agent", "the agent"];
   const what = outcome.label
     ? `${who} chose “${outcome.label}”`
     : ask.status === "dropped"
-      ? `Dropped by ${who === "You" ? "you" : "the agent"}`
+      ? `Dropped by ${by}`
       : ask.status === "done"
-        ? `Marked done by ${who === "You" ? "you" : "the agent"}`
+        ? `Marked done by ${by}`
         : `${who} answered`;
   return (
     <Text style={styles.muted}>

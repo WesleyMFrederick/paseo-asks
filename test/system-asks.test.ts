@@ -1,0 +1,204 @@
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import type { Server } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { listen } from "../server/listener";
+import { Outbox, type AgentState, type Courier } from "../server/outbox";
+import { AsksService } from "../server/service";
+import { AskStore } from "../server/store";
+import { SYSTEM_OWNER, SystemAsks } from "../server/system-asks";
+import { SystemReportStore, systemReportRoutes } from "../server/system-report-store";
+
+const WORKSPACE = "wks_upstream";
+const SHA_A = "a".repeat(40);
+const ALERT = {
+  kind: "alert",
+  schemaVersion: 1,
+  alertKey: "paseo:live:2026-12-03:missed-run",
+  repo: "paseo",
+  mode: "live",
+  pacificDate: "2026-12-03",
+  alertKind: "missed-run",
+  detectedAt: "2026-12-03T11:35:00Z",
+  evidencePath: "/state/receipts/live/paseo/2026-12-03.json",
+  surface: "ask",
+  next: { actor: "USER", command: "bun run upstream-sync run --repo paseo" },
+  desktopBuild: "not-produced",
+};
+const RUN = {
+  kind: "run",
+  schemaVersion: 1,
+  runId: "paseo:live:2026-12-03:1",
+  seq: 1,
+  repo: "paseo",
+  mode: "live",
+  pacificDate: "2026-12-03",
+  surface: "status",
+  state: "synced",
+  expectedAt: "2026-12-03T11:00:00Z",
+  startedAt: "2026-12-03T11:40:00Z",
+  lastProgressAt: "2026-12-03T11:45:00Z",
+  stages: [{ stage: "fetch", status: "unchanged", at: SHA_A }],
+  next: { actor: "none" },
+  desktopBuild: "not-produced",
+  logPath: "/state/runs/paseo/paseo:live:2026-12-03:1.jsonl",
+};
+const AWAITING_REVIEW = {
+  ...RUN,
+  surface: "ask",
+  state: "awaiting-review",
+  next: { actor: "USER", command: "bun run upstream-sync approve paseo:live:2026-12-03:1" },
+};
+
+class SilentCourier implements Courier {
+  sent: string[] = [];
+  async state(): Promise<AgentState> {
+    return "idle";
+  }
+  async send(agentId: string) {
+    this.sent.push(agentId);
+  }
+}
+
+let dir: string;
+let server: Server;
+let asks: AskStore;
+let courier: SilentCourier;
+let service: AsksService;
+
+async function post(report: unknown): Promise<number> {
+  const { port, token } = JSON.parse(readFileSync(join(dir, "server.json"), "utf8"));
+  const response = await fetch(`http://127.0.0.1:${port}/system-report`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}` },
+    body: JSON.stringify({ workspaceId: WORKSPACE, report }),
+  });
+  return response.status;
+}
+
+beforeEach(async () => {
+  dir = mkdtempSync(join(tmpdir(), "asks-system-asks-"));
+  asks = new AskStore(dir);
+  courier = new SilentCourier();
+  service = new AsksService(asks, new Outbox(dir, courier, async () => {}), async () => null);
+  server = await listen(dir, systemReportRoutes(new SystemReportStore(dir), new SystemAsks(asks)));
+});
+
+afterEach(() => {
+  server.close();
+  rmSync(dir, { recursive: true, force: true });
+});
+
+describe("asks raised by upstream sync reports", () => {
+  it("Given a watchdog alert When it is posted Then one open system-owned ask names it and its command, and no agent is messaged", async () => {
+    // When
+    expect(await post(ALERT)).toBe(200);
+
+    // Then
+    const [ask, ...rest] = asks.list(WORKSPACE);
+    expect(rest).toEqual([]);
+    expect(ask).toMatchObject({ status: "open", ownerAgentId: SYSTEM_OWNER, systemKey: ALERT.alertKey, actions: [] });
+    expect(ask!.title).toContain("missed-run");
+    expect(ask!.body).toContain(ALERT.next.command);
+    expect(courier.sent).toEqual([]);
+  });
+
+  it("Given a routine run report on the status surface When it is posted Then no ask is raised", async () => {
+    // When
+    await post({ ...RUN, state: "running", next: { actor: "SYSTEM", retryAt: "2026-12-03T12:00:00Z" } });
+
+    // Then
+    expect(asks.list(WORKSPACE)).toEqual([]);
+  });
+
+  it("Given an open ask for an alert When the same alert is detected again later Then the same ask is updated in place", async () => {
+    // Given
+    await post(ALERT);
+    const [first] = asks.list(WORKSPACE);
+
+    // When
+    await post({ ...ALERT, detectedAt: "2026-12-03T11:50:00Z" });
+
+    // Then
+    const [ask, ...rest] = asks.list(WORKSPACE);
+    expect(rest).toEqual([]);
+    expect(ask!.id).toBe(first!.id);
+    expect(ask!.status).toBe("open");
+    expect(ask!.body).toContain("2026-12-03T11:50:00Z");
+  });
+
+  it("Given an open ask for a missed-run alert When a run report for the same repo, mode and date arrives Then the ask closes itself with a note naming that run", async () => {
+    // Given
+    await post(ALERT);
+
+    // When
+    await post(RUN);
+
+    // Then
+    const [ask] = asks.list(WORKSPACE);
+    expect(ask!.status).toBe("done");
+    expect(ask!.outcome).toMatchObject({ by: "system" });
+    expect(ask!.outcome!.note).toContain(RUN.runId);
+    expect(courier.sent).toEqual([]);
+  });
+
+  it("Given an ask for a run awaiting review When a newer report of that run no longer waits on the human Then the ask closes itself", async () => {
+    // Given
+    await post(AWAITING_REVIEW);
+    expect(asks.list(WORKSPACE)[0]!.status).toBe("open");
+
+    // When
+    await post({ ...RUN, seq: 2 });
+
+    // Then
+    const [ask, ...rest] = asks.list(WORKSPACE);
+    expect(rest).toEqual([]);
+    expect(ask!.status).toBe("done");
+    expect(ask!.outcome!.note).toContain("synced");
+  });
+
+  it("Given an ask for a run awaiting review When a newer report of that run still awaits review Then the ask stays open", async () => {
+    // Given
+    await post(AWAITING_REVIEW);
+
+    // When
+    await post({ ...AWAITING_REVIEW, seq: 2, lastProgressAt: "2026-12-03T11:55:00Z" });
+
+    // Then
+    const [ask, ...rest] = asks.list(WORKSPACE);
+    expect(rest).toEqual([]);
+    expect(ask!.status).toBe("open");
+  });
+
+  it("Given the human marked an alert's ask done When the same alert is reported again Then the ask stays done, no new ask appears and nobody is messaged", async () => {
+    // Given
+    await post(ALERT);
+    const [raised] = asks.list(WORKSPACE);
+    const { delivery } = await service.act({ workspaceId: WORKSPACE, id: raised!.id, verb: "done" });
+
+    // When
+    await post({ ...ALERT, detectedAt: "2026-12-03T11:50:00Z" });
+
+    // Then
+    expect(delivery).toBe("nobody");
+    const [ask, ...rest] = asks.list(WORKSPACE);
+    expect(rest).toEqual([]);
+    expect(ask!.status).toBe("done");
+    expect(ask!.outcome!.by).toBe("human");
+    expect(courier.sent).toEqual([]);
+  });
+
+  it("Given the human dropped a run's ask When an alert with a new key arrives Then a new ask is raised for it", async () => {
+    // Given
+    await post(AWAITING_REVIEW);
+    await service.act({ workspaceId: WORKSPACE, id: asks.list(WORKSPACE)[0]!.id, verb: "drop" });
+
+    // When
+    await post({ ...ALERT, alertKey: "paseo:live:2026-12-03:stale-candidate", alertKind: "stale-candidate", detectedAt: "2026-12-03T12:30:00Z" });
+
+    // Then
+    const open = asks.list(WORKSPACE).filter((ask) => ask.status === "open");
+    expect(open.map((ask) => ask.systemKey)).toEqual(["paseo:live:2026-12-03:stale-candidate"]);
+  });
+});

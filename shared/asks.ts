@@ -21,7 +21,7 @@ export const OutcomeSchema = z.object({
   actionId: z.string().optional(),
   label: z.string().optional(),
   note: z.string().optional(),
-  by: z.enum(["human", "agent"]),
+  by: z.enum(["human", "agent", "system"]),
   at: z.string(),
 });
 
@@ -85,6 +85,12 @@ export const AskSchema = z.object({
   relayedTo: z.array(RelayStampSchema).optional(),
   /** The explainer's own workspace. Unset for a side chat in the ask's workspace (the fallback, and asks from before). */
   discussionWorkspaceId: z.string().optional(),
+  /**
+   * Raised by the plugin for an upstream sync report that needs the human: the report's run id or alert key. Its
+   * owner is `SYSTEM_OWNER`, not an agent, so nobody is told when it closes; the plugin closes it when a later report
+   * clears the problem and never reopens one the human closed.
+   */
+  systemKey: z.string().optional(),
   /** callKey() of the latest agent call on this ask; its chat card stays live, older ones show their own snapshot. */
   lastCall: z.string().optional(),
   createdAt: z.string(),

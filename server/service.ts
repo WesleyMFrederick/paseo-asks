@@ -240,7 +240,7 @@ export class AsksService {
           if ("autoStatus" in applied && applied.autoStatus && ask.status !== "in_progress") {
             this.flipLog({ at: updated.updatedAt, cause: "owner_call", workspaceId: ask.workspaceId, askId: id, ownerAgentId: ask.ownerAgentId, from: ask.status, to: "in_progress" });
           }
-          if (agentId !== ask.ownerAgentId && !ask.orphaned && patch.status && patch.status !== ask.status) {
+          if (agentId !== ask.ownerAgentId && !ask.orphaned && !ask.systemKey && patch.status && patch.status !== ask.status) {
             this.notify(ask, `[asks] ${ask.id} (${ask.title}) marked ${patch.status.replace("_", " ")} in a side chat.`);
           }
           return render(updated, paths.notes);
@@ -253,7 +253,7 @@ export class AsksService {
           const outcome = { actionId, label, note, by: "agent" as const, at: new Date().toISOString() };
           const resolved = await this.store.update(ask.workspaceId, id, { status: "done", outcome, lastCall: callKey("resolve", args) });
           // A side chat (or any other agent) closing someone else's ask: the owner must hear about it.
-          if (agentId !== ask.ownerAgentId && !ask.orphaned) {
+          if (agentId !== ask.ownerAgentId && !ask.orphaned && !ask.systemKey) {
             const choice = label ? `: ${label}` : "";
             const summary = note ? ` Summary: ${note}` : "";
             this.notify(ask, `[asks] ${ask.id} (${ask.title}) resolved in a side chat${choice}.${summary}`);
@@ -333,6 +333,7 @@ export class AsksService {
         break;
       case "reply":
         if (!note) throw new Error("A reply needs text");
+        if (ask.systemKey) throw new Error(`${ask.id} comes from the upstream sync, which reads no replies; mark it done or drop it`);
         // Answered, so the next move is the agent's: leave "waiting on you" now rather than when the agent gets to it.
         // New options from the agent release the hold. Automatic in-progress asks have not been answered yet either.
         next = await this.store.update(
@@ -344,7 +345,7 @@ export class AsksService {
         break;
     }
     this.tellDiscussion(ask, input.verb, input.actionId);
-    if (ask.orphaned) return { ask: next, delivery: "nobody" };
+    if (ask.orphaned || ask.systemKey) return { ask: next, delivery: "nobody" };
     const sent = this.notify(ask, message);
     await this.outbox.flush(ask.ownerAgentId);
     const state = this.outbox.state(sent.id);

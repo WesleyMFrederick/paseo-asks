@@ -42,7 +42,8 @@ export class RunStatus {
     const states = new Map<string, Promise<OwnerState>>();
     for (const ask of this.store.list()) {
       const auto = ask.status === "in_progress" && ask.autoStatus;
-      if (ask.status !== "open" && !auto) continue;
+      // An upstream sync ask has no agent behind it: it stays open until a report or the human closes it.
+      if (ask.systemKey || (ask.status !== "open" && !auto)) continue;
       const lookup = states.get(ask.ownerAgentId) ?? state(ask.ownerAgentId);
       states.set(ask.ownerAgentId, lookup);
       const running = (await lookup) === "running";

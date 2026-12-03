@@ -22,6 +22,7 @@ import { AsksService, instructions, TOOLS, type OwnerState } from "./server/serv
 import { AskStore } from "./server/store";
 import { attentionForOpenAsks } from "./server/schedule-attention";
 import { SystemReportStore, systemReportRoutes } from "./server/system-report-store";
+import { SystemAsks } from "./server/system-asks";
 import { PrWatcher } from "./server/watcher";
 import { activeWorkspaces, asksForSurfaces, isBackground } from "./server/workspaces";
 import { displaySettings, reviewSettings } from "./shared/settings";
@@ -299,8 +300,9 @@ export default function contribute(server: PluginServerContext) {
     "/reassign": async (input) => service.reassign(ReassignInputSchema.parse(input)),
     // Mark done an open ask whose owner is closed; refused while the owner is running or idle.
     "/close": async (input) => service.close(CloseInputSchema.parse(input)),
-    // The upstream sync's run reports and watchdog alerts, upserted for the passive status view; never starts an agent.
-    ...systemReportRoutes(systemReports),
+    // The upstream sync's run reports and watchdog alerts, upserted for the status view; the ones that need the human
+    // also raise a system-owned ask, closed by a later clearing report. Never starts or messages an agent.
+    ...systemReportRoutes(systemReports, new SystemAsks(store)),
   });
   const timer = setInterval(() => {
     if (paseo && outbox.pending().length) void outbox.flush();

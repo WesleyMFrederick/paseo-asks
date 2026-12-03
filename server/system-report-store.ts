@@ -7,9 +7,11 @@ import {
   StoredReportSchema,
   SystemReportInputSchema,
   type StoredReport,
+  type SystemReportInput,
   type SystemReportResult,
 } from "../shared/system-report";
 import type { Route } from "./listener";
+import type { SystemAsks } from "./system-asks";
 
 /** A report that does not decode as the upstream sync's `Report`. The listener answers 400; nothing is stored. */
 export class SystemReportInvalidError extends Error {
@@ -21,8 +23,8 @@ export class SystemReportInvalidError extends Error {
 }
 
 /**
- * Status reports from the upstream sync, one JSON file per workspace. Passive: storing a report never messages,
- * creates or starts an agent. Writes are synchronous, so one process never interleaves two of them.
+ * Status reports from the upstream sync, one JSON file per workspace. Storing a report never messages, creates or
+ * starts an agent. Writes are synchronous, so one process never interleaves two of them.
  */
 export class SystemReportStore {
   private readonly dir: string;
@@ -71,7 +73,18 @@ export class SystemReportStore {
   }
 }
 
-/** The listener route the upstream sync's `report-flush` posts to. */
-export function systemReportRoutes(store: SystemReportStore): Record<string, Route> {
-  return { "/system-report": async (input) => store.accept(input) };
+/**
+ * The listener route the upstream sync's `report-flush` posts to. After every accepted post, duplicates included so a
+ * replay repairs a sync a crash cut short, the workspace's asks follow its reports (`SystemAsks`).
+ */
+export function systemReportRoutes(store: SystemReportStore, asks: SystemAsks): Record<string, Route> {
+  return {
+    "/system-report": async (input) => {
+      const result = store.accept(input);
+      // accept() decoded it, so the workspace id is there.
+      const { workspaceId } = input as SystemReportInput;
+      await asks.sync(workspaceId, store.list(workspaceId));
+      return result;
+    },
+  };
 }

@@ -3,8 +3,8 @@ import { z } from "zod";
 
 /**
  * The upstream sync's `Report` (a `RunReport` or an `AlertReport`), mirrored from its Effect Schema in
- * cc-workflows-plugin `src/upstream-sync/src/schema.ts`. Same fields, same checks; unknown keys are dropped,
- * as Effect's decode drops them. Change both together.
+ * cc-workflows-plugin `src/upstream-sync/src/schema.ts`. Same fields, same checks; unknown keys are refused at every
+ * level, as the sync's decoder refuses them (`onExcessProperty: "error"`). Change both together.
  */
 
 const SHA256_PATTERN = /^[0-9a-f]{64}$/;
@@ -75,20 +75,20 @@ const BlockReason = z.enum([
 
 /** A held stage's admission: never `not-heavy` or `granted`. */
 const HeldAdmission = z.union([
-  z.object({ kind: z.literal("pending"), askedAt: Instant }),
-  z.object({ kind: z.literal("refused"), reason: z.string() }),
-  z.object({ kind: z.literal("quota-held"), reason: z.string() }),
-  z.object({ kind: z.literal("unavailable"), reason: z.string() }),
+  z.strictObject({ kind: z.literal("pending"), askedAt: Instant }),
+  z.strictObject({ kind: z.literal("refused"), reason: z.string() }),
+  z.strictObject({ kind: z.literal("quota-held"), reason: z.string() }),
+  z.strictObject({ kind: z.literal("unavailable"), reason: z.string() }),
 ]);
 
 export const StageOutcomeSchema = z
   .union([
-    z.object({ stage: StageName, status: z.literal("advanced"), before: Sha, after: Sha }),
-    z.object({ stage: StageName, status: z.literal("unchanged"), at: Sha }),
-    z.object({ stage: StageName, status: z.literal("blocked"), reason: BlockReason }),
-    z.object({ stage: StageName, status: z.literal("held"), admission: HeldAdmission }),
-    z.object({ stage: StageName, status: z.literal("skipped"), because: StageName }),
-    z.object({
+    z.strictObject({ stage: StageName, status: z.literal("advanced"), before: Sha, after: Sha }),
+    z.strictObject({ stage: StageName, status: z.literal("unchanged"), at: Sha }),
+    z.strictObject({ stage: StageName, status: z.literal("blocked"), reason: BlockReason }),
+    z.strictObject({ stage: StageName, status: z.literal("held"), admission: HeldAdmission }),
+    z.strictObject({ stage: StageName, status: z.literal("skipped"), because: StageName }),
+    z.strictObject({
       stage: z.literal("dev"),
       status: z.literal("conflicted"),
       unmergedPaths: z.array(NonEmptyString).min(1),
@@ -104,16 +104,16 @@ export const StageOutcomeSchema = z
 export type StageOutcome = z.infer<typeof StageOutcomeSchema>;
 
 export const NextStepSchema = z.union([
-  z.object({ actor: z.literal("none") }),
-  z.object({ actor: z.literal("SYSTEM"), retryAt: Instant }),
-  z.object({ actor: z.literal("AGENT"), dispatchKey: DispatchKey }),
-  z.object({ actor: z.literal("USER"), command: NonEmptyString }),
+  z.strictObject({ actor: z.literal("none") }),
+  z.strictObject({ actor: z.literal("SYSTEM"), retryAt: Instant }),
+  z.strictObject({ actor: z.literal("AGENT"), dispatchKey: DispatchKey }),
+  z.strictObject({ actor: z.literal("USER"), command: NonEmptyString }),
 ]);
 export type NextStep = z.infer<typeof NextStepSchema>;
 
 /** A run's report, derived from its receipt; ordered within a run by `seq`. `surface` is `ask` only with a USER next step. */
 export const RunReportSchema = z
-  .object({
+  .strictObject({
     kind: z.literal("run"),
     schemaVersion: SchemaVersion,
     runId: RunId,
@@ -142,7 +142,7 @@ export type RunReport = z.infer<typeof RunReportSchema>;
 
 /** A watchdog alert: it has no run behind it, so it carries no run id. One alert per `alertKey`. */
 export const AlertReportSchema = z
-  .object({
+  .strictObject({
     kind: z.literal("alert"),
     schemaVersion: SchemaVersion,
     alertKey: AlertKey,
@@ -153,7 +153,7 @@ export const AlertReportSchema = z
     detectedAt: Instant,
     evidencePath: NonEmptyString,
     surface: z.literal("ask"),
-    next: z.object({ actor: z.literal("USER"), command: NonEmptyString }),
+    next: z.strictObject({ actor: z.literal("USER"), command: NonEmptyString }),
     desktopBuild: z.literal("not-produced"),
   })
   .superRefine((alert, ctx) => {
@@ -235,29 +235,37 @@ function nextLine(next: NextStep): string {
 }
 
 /**
- * The status view's rows, newest date first. A run report for a repo, mode and date closes that date's alerts
- * detected by the run's latest moment, so they leave the view; an alert detected later is a new problem and stays.
- * The latest moment is the run's last progress, else its start; a report with neither (retryable, missed) uses the
- * time Paseo received it, never the scheduled time, which comes before any alert. Within one run only its latest
- * report is stored.
+ * Which run closes each alert, by alert key. A run report for a repo, mode and date closes that date's alerts detected
+ * by the run's latest moment; an alert detected later is a new problem and stays open. The latest moment is the run's
+ * last progress, else its start; a report with neither (retryable, missed) uses the time Paseo received it, never the
+ * scheduled time, which comes before any alert. Tradeoff: a report the outbox delivers late (Paseo was down) gets a
+ * late received time, so it also closes an alert detected between the run's real stop and that delivery, which hides a
+ * real new problem until the next alert. Within one run only its latest report is stored.
  */
-export function statusRows(stored: readonly StoredReport[]): StatusRow[] {
-  const reports = stored.map((entry) => entry.report);
+export function closingRuns(stored: readonly StoredReport[]): Map<string, string> {
   const day = (report: Report) => `${report.repo}:${report.mode}:${report.pacificDate}`;
-  const ranUntil = new Map<string, string>();
+  const ranUntil = new Map<string, { at: string; runId: string }>();
   for (const { report, receivedAt } of stored) {
     if (report.kind !== "run") continue;
-    const latest = report.lastProgressAt ?? report.startedAt ?? receivedAt;
+    const at = report.lastProgressAt ?? report.startedAt ?? receivedAt;
     const known = ranUntil.get(day(report));
-    if (!known || compareInstants(latest, known) > 0) ranUntil.set(day(report), latest);
+    if (!known || compareInstants(at, known.at) > 0) ranUntil.set(day(report), { at, runId: report.runId });
   }
-  const closed = (report: Report) => {
-    if (report.kind !== "alert") return false;
+  const closing = new Map<string, string>();
+  for (const { report } of stored) {
+    if (report.kind !== "alert") continue;
     const until = ranUntil.get(day(report));
-    return until !== undefined && compareInstants(report.detectedAt, until) <= 0;
-  };
-  return reports
-    .filter((report) => !closed(report))
+    if (until && compareInstants(report.detectedAt, until.at) <= 0) closing.set(report.alertKey, until.runId);
+  }
+  return closing;
+}
+
+/** The status view's rows, newest date first, without the alerts a run closed (`closingRuns`). */
+export function statusRows(stored: readonly StoredReport[]): StatusRow[] {
+  const closing = closingRuns(stored);
+  return stored
+    .map((entry) => entry.report)
+    .filter((report) => report.kind !== "alert" || !closing.has(report.alertKey))
     .sort((a, b) => b.pacificDate.localeCompare(a.pacificDate) || reportKey(a).localeCompare(reportKey(b)))
     .map((report) => {
       const title = `${report.repo} · ${report.mode} · ${report.pacificDate}`;

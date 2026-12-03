@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { listen } from "../server/listener";
+import { AskStore } from "../server/store";
+import { SystemAsks } from "../server/system-asks";
 import { SystemReportStore, systemReportRoutes } from "../server/system-report-store";
 import { statusRows } from "../shared/system-report";
 
@@ -65,7 +67,7 @@ beforeEach(async () => {
   dir = mkdtempSync(join(tmpdir(), "asks-system-report-"));
   clock = new Date("2026-12-03T12:00:00Z");
   store = new SystemReportStore(dir, () => clock);
-  server = await listen(dir, systemReportRoutes(store));
+  server = await listen(dir, systemReportRoutes(store, new SystemAsks(new AskStore(dir))));
 });
 
 afterEach(() => {
@@ -146,17 +148,29 @@ describe("POST /system-report", () => {
     expect(store.list(WORKSPACE)).toEqual([]);
   });
 
-  it("Given an alert that also names a run id When it is posted Then the stored alert carries no run id", async () => {
+  it("Given an alert that also names a run id When it is posted Then it is refused, as the sync's own decoder refuses unknown keys", async () => {
     // Given
     const report = { ...ALERT, runId: "oh-my-pi:live:2026-12-02:1" };
+
+    // When
+    const { status, json } = await post({ workspaceId: WORKSPACE, report });
+
+    // Then
+    expect(status).toBe(400);
+    expect(json.error).toMatch(/^SystemReportInvalidError: /);
+    expect(store.list(WORKSPACE)).toEqual([]);
+  });
+
+  it("Given a run report whose stage carries an unknown key When it is posted Then it is refused", async () => {
+    // Given
+    const report = { ...RUN, stages: [{ ...RUN.stages[0], note: "extra" }] };
 
     // When
     const { status } = await post({ workspaceId: WORKSPACE, report });
 
     // Then
-    expect(status).toBe(200);
-    const [stored] = store.list(WORKSPACE);
-    expect(stored!.report).not.toHaveProperty("runId");
+    expect(status).toBe(400);
+    expect(store.list(WORKSPACE)).toEqual([]);
   });
 
   it("Given an alert that carries a run id instead of an alert key When it is posted Then it is refused", async () => {
