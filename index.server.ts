@@ -21,9 +21,11 @@ import { RunStatus, type FlipLogEntry } from "./server/run-status";
 import { AsksService, instructions, TOOLS, type OwnerState } from "./server/service";
 import { AskStore } from "./server/store";
 import { attentionForOpenAsks } from "./server/schedule-attention";
+import { SystemReportStore, systemReportRoutes } from "./server/system-report-store";
 import { PrWatcher } from "./server/watcher";
 import { activeWorkspaces, asksForSurfaces, isBackground } from "./server/workspaces";
 import { displaySettings, reviewSettings } from "./shared/settings";
+import { listSystemReports } from "./shared/system-report";
 
 const FLUSH_EVERY_MS = 20_000;
 const PR_EVERY_MS = 120_000;
@@ -66,6 +68,7 @@ export default function contribute(server: PluginServerContext) {
     );
   };
   const store = new AskStore(dir);
+  const systemReports = new SystemReportStore(dir);
   const courier: Courier = {
     async state(agentId) {
       const handle = requirePaseo().agents.ref(agentId);
@@ -261,6 +264,11 @@ export default function contribute(server: PluginServerContext) {
     const position = await findAskCall(api.agents.ref(ask.ownerAgentId).timeline, ask.id).catch(() => null);
     return position ? { agentId: ask.ownerAgentId, position } : { agentId: ask.ownerAgentId };
   });
+  // The upstream sync's status, shown in the workspace its install config names; read-only.
+  server.handle(listSystemReports, ({ workspaceId }, { paseo: api }) => {
+    capture(api);
+    return { reports: systemReports.list(workspaceId) };
+  });
 
   const listening = listen(dir, {
     // Read when an agent's MCP session starts, so a changed setting reaches agents started or resumed after it.
@@ -291,6 +299,8 @@ export default function contribute(server: PluginServerContext) {
     "/reassign": async (input) => service.reassign(ReassignInputSchema.parse(input)),
     // Mark done an open ask whose owner is closed; refused while the owner is running or idle.
     "/close": async (input) => service.close(CloseInputSchema.parse(input)),
+    // The upstream sync's run reports and watchdog alerts, upserted for the passive status view; never starts an agent.
+    ...systemReportRoutes(systemReports),
   });
   const timer = setInterval(() => {
     if (paseo && outbox.pending().length) void outbox.flush();

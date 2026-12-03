@@ -20,7 +20,9 @@ export async function listen(dir: string, routes: Record<string, Route>): Promis
     try {
       reply(200, await route(raw ? JSON.parse(raw) : {}));
     } catch (error) {
-      reply(500, { error: error instanceof Error ? error.message : String(error) });
+      // An error naming its own status (e.g. 400 for a malformed report) keeps it; anything else is a server fault.
+      const status = (error as { status?: unknown } | null)?.status;
+      reply(typeof status === "number" ? status : 500, { error: error instanceof Error ? error.message : String(error) });
     }
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));

@@ -18,6 +18,7 @@ import { inboxReview, OpenPrContext } from "./client/inbox";
 import { AgentAsks, AskCard, AsksView, POLL_MS, useAsks, WorkspaceAskEntry } from "./client/AsksView";
 import { SettingsScreen } from "./client/SettingsScreen";
 import { observeSnoozedWorkspaces, snoozedWorkspaceIds, useSnoozedWorkspaceIds } from "./client/snoozed";
+import { SystemStatusView } from "./client/system-status-view";
 import { listAsks, pillLabel, readerAsks, waitingCount, workspaceAsks, type Ask } from "./shared/asks";
 import { createWorkspaceSummaries, type SummaryEntryProps } from "./client/summary";
 import { ASKS_MESSAGE, AsksMessageSchema, parseAsksMessage, type AsksMessage as AsksMessageData } from "./shared/messages";
@@ -35,6 +36,10 @@ function WorkspacePanel(props: PluginWorkspacePanelProps) {
       />
     </OpenPrContext.Provider>
   );
+}
+
+function SystemStatusPanel({ theme, layout, workspaceId }: PluginWorkspacePanelProps) {
+  return <SystemStatusView theme={theme} compact={layout.compact} workspaceId={workspaceId} />;
 }
 
 /** A waiting ask in the host's Overview, answered in place instead of in the Asks panel. */
@@ -243,6 +248,15 @@ export default function contribute(client: PluginClientContext) {
     context: "workspace",
     locations: ["workspace", "explorer"],
     Component: WorkspacePanel,
+  });
+  // The upstream sync's status: a passive view, kept out of the Ask list.
+  client.addWorkspacePanel({
+    id: "upstream-sync-status",
+    title: "Upstream sync",
+    icon: "RefreshCw",
+    context: "workspace",
+    locations: ["workspace", "explorer"],
+    Component: SystemStatusPanel,
   });
   client.addScreen({ id: "asks", title: "Asks", Component: GlobalScreen });
   client.addSettingsScreen({ id: "asks", title: "Asks", icon: "MessageCircleQuestionMark", Component: SettingsScreen });

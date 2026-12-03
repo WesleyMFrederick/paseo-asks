@@ -1,0 +1,221 @@
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import type { Server } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { listen } from "../server/listener";
+import { SystemReportStore, systemReportRoutes } from "../server/system-report-store";
+import { statusRows } from "../shared/system-report";
+
+const WORKSPACE = "wks_upstream";
+const SHA_A = "a".repeat(40);
+const SHA_B = "b".repeat(40);
+const RUN = {
+  kind: "run",
+  schemaVersion: 1,
+  runId: "paseo:live:2026-12-03:1",
+  seq: 1,
+  repo: "paseo",
+  mode: "live",
+  pacificDate: "2026-12-03",
+  surface: "status",
+  state: "running",
+  expectedAt: "2026-12-03T11:00:00Z",
+  startedAt: "2026-12-03T11:00:05Z",
+  lastProgressAt: "2026-12-03T11:01:00Z",
+  stages: [{ stage: "fetch", status: "advanced", before: SHA_A, after: SHA_B }],
+  next: { actor: "SYSTEM", retryAt: "2026-12-03T11:15:00Z" },
+  desktopBuild: "not-produced",
+  logPath: "/state/runs/paseo/paseo:live:2026-12-03:1.jsonl",
+};
+const ALERT = {
+  kind: "alert",
+  schemaVersion: 1,
+  alertKey: "oh-my-pi:live:2026-12-02:missed-run",
+  repo: "oh-my-pi",
+  mode: "live",
+  pacificDate: "2026-12-02",
+  alertKind: "missed-run",
+  detectedAt: "2026-12-02T11:35:00Z",
+  evidencePath: "/state/receipts/live/oh-my-pi/2026-12-02.json",
+  surface: "ask",
+  next: { actor: "USER", command: "bun run upstream-sync run --repo oh-my-pi" },
+  desktopBuild: "not-produced",
+};
+
+let dir: string;
+let server: Server;
+let store: SystemReportStore;
+
+type Reply = { result?: string; key?: string; error?: string };
+
+async function post(body: unknown): Promise<{ status: number; json: Reply }> {
+  const { port, token } = JSON.parse(readFileSync(join(dir, "server.json"), "utf8"));
+  const response = await fetch(`http://127.0.0.1:${port}/system-report`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}` },
+    body: JSON.stringify(body),
+  });
+  // The listener's own reply: a SystemReportResult or { error }.
+  return { status: response.status, json: (await response.json()) as Reply };
+}
+
+beforeEach(async () => {
+  dir = mkdtempSync(join(tmpdir(), "asks-system-report-"));
+  store = new SystemReportStore(dir);
+  server = await listen(dir, systemReportRoutes(store));
+});
+
+afterEach(() => {
+  server.close();
+  rmSync(dir, { recursive: true, force: true });
+});
+
+describe("POST /system-report", () => {
+  it("Given a valid run report When it is posted Then it is stored and the status view shows its times, stages, next step and build", async () => {
+    // Given
+    const report = RUN;
+
+    // When
+    const { status, json } = await post({ workspaceId: WORKSPACE, report });
+
+    // Then
+    expect(status).toBe(200);
+    expect(json).toEqual({ result: "stored", key: RUN.runId });
+    const [row] = statusRows(store.list(WORKSPACE));
+    expect(row).toMatchObject({
+      title: "paseo · live · 2026-12-03",
+      state: "running",
+      needsYou: false,
+      times: ["expected 2026-12-03T11:00:00Z", "started 2026-12-03T11:00:05Z", "last progress 2026-12-03T11:01:00Z"],
+      stages: ["fetch: advanced aaaaaaa → bbbbbbb"],
+      next: "Next: the sync retries at 2026-12-03T11:15:00Z",
+      build: "Desktop app: not built (source sync only)",
+      path: RUN.logPath,
+    });
+  });
+
+  it("Given a valid watchdog alert When it is posted Then the status view shows it as waiting on the human with its command and evidence", async () => {
+    // Given
+    const report = ALERT;
+
+    // When
+    const { status } = await post({ workspaceId: WORKSPACE, report });
+
+    // Then
+    expect(status).toBe(200);
+    expect(statusRows(store.list(WORKSPACE))).toEqual([
+      expect.objectContaining({
+        key: ALERT.alertKey,
+        state: "alert: missed-run",
+        needsYou: true,
+        next: "Next: you run bun run upstream-sync run --repo oh-my-pi",
+        path: ALERT.evidencePath,
+      }),
+    ]);
+  });
+
+  it("Given a report with a short commit id and no log path When it is posted Then it is refused with SystemReportInvalidError and nothing is stored", async () => {
+    // Given
+    const { logPath: _logPath, ...rest } = RUN;
+    const report = { ...rest, stages: [{ stage: "fetch", status: "unchanged", at: "abc123" }] };
+
+    // When
+    const { status, json } = await post({ workspaceId: WORKSPACE, report });
+
+    // Then
+    expect(status).toBe(400);
+    expect(json.error).toMatch(/^SystemReportInvalidError: /);
+    expect(json.error).toContain("40-character lowercase hex commit id");
+    expect(store.list(WORKSPACE)).toEqual([]);
+  });
+
+  it("Given a run report on the ask surface whose next step is not the human's When it is posted Then it is refused by name", async () => {
+    // Given
+    const report = { ...RUN, surface: "ask", next: { actor: "SYSTEM", retryAt: "2026-12-03T11:15:00Z" } };
+
+    // When
+    const { status, json } = await post({ workspaceId: WORKSPACE, report });
+
+    // Then
+    expect(status).toBe(400);
+    expect(json.error).toMatch(/^SystemReportInvalidError: /);
+    expect(json.error).toContain("surface ask needs a USER next step");
+    expect(store.list(WORKSPACE)).toEqual([]);
+  });
+
+  it("Given an alert that also names a run id When it is posted Then the stored alert carries no run id", async () => {
+    // Given
+    const report = { ...ALERT, runId: "oh-my-pi:live:2026-12-02:1" };
+
+    // When
+    const { status } = await post({ workspaceId: WORKSPACE, report });
+
+    // Then
+    expect(status).toBe(200);
+    const [stored] = store.list(WORKSPACE);
+    expect(stored!.report).not.toHaveProperty("runId");
+  });
+
+  it("Given an alert that carries a run id instead of an alert key When it is posted Then it is refused", async () => {
+    // Given
+    const { alertKey: _alertKey, ...rest } = ALERT;
+    const report = { ...rest, runId: "oh-my-pi:live:2026-12-02:1" };
+
+    // When
+    const { status, json } = await post({ workspaceId: WORKSPACE, report });
+
+    // Then
+    expect(status).toBe(400);
+    expect(json.error).toMatch(/^SystemReportInvalidError: /);
+    expect(store.list(WORKSPACE)).toEqual([]);
+  });
+
+  it("Given the outbox replays one report three times When each is posted Then the view holds exactly one card for it", async () => {
+    // Given
+    const input = { workspaceId: WORKSPACE, report: RUN };
+
+    // When
+    const results = [await post(input), await post(input), await post(input)];
+
+    // Then
+    expect(results.map(({ json }) => json.result)).toEqual(["stored", "duplicate", "duplicate"]);
+    expect(statusRows(store.list(WORKSPACE))).toHaveLength(1);
+  });
+
+  it("Given a run's seq 2 report is shown When its seq 1 report arrives late Then it is dropped and the newer outcome stays", async () => {
+    // Given
+    const newer = { ...RUN, seq: 2, state: "synced", next: { actor: "none" } };
+    await post({ workspaceId: WORKSPACE, report: newer });
+
+    // When
+    const { json } = await post({ workspaceId: WORKSPACE, report: RUN });
+
+    // Then
+    expect(json.result).toBe("stale");
+    expect(statusRows(store.list(WORKSPACE)).map((row) => row.state)).toEqual(["synced"]);
+  });
+
+  it("Given a missed-run alert for a date When a run report for the same repo, mode and date arrives Then the alert leaves the view", async () => {
+    // Given
+    await post({ workspaceId: WORKSPACE, report: ALERT });
+    const run = { ...RUN, runId: "oh-my-pi:live:2026-12-02:1", repo: "oh-my-pi", pacificDate: "2026-12-02" };
+
+    // When
+    await post({ workspaceId: WORKSPACE, report: run });
+
+    // Then
+    expect(statusRows(store.list(WORKSPACE)).map((row) => row.key)).toEqual(["oh-my-pi:live:2026-12-02:1"]);
+  });
+
+  it("Given reports for one workspace When another workspace's view is read Then it shows none of them", async () => {
+    // Given
+    await post({ workspaceId: WORKSPACE, report: RUN });
+
+    // When
+    const other = store.list("wks_other");
+
+    // Then
+    expect(other).toEqual([]);
+  });
+});
