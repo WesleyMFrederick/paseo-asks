@@ -18,7 +18,7 @@ import { checkFilePaths, diskPathEnv } from "./server/file-paths";
 import { dataDir } from "./server/paths";
 import { isAsksPermission } from "./server/permissions";
 import { RunStatus, type FlipLogEntry } from "./server/run-status";
-import { AsksService, instructions, TOOLS, type OwnerState } from "./server/service";
+import { AsksService, handBackUndelivered, instructions, TOOLS, type OwnerState } from "./server/service";
 import { AskStore } from "./server/store";
 import { attentionForOpenAsks } from "./server/schedule-attention";
 import { SystemReportStore, systemReportRoutes } from "./server/system-report-store";
@@ -83,17 +83,7 @@ export default function contribute(server: PluginServerContext) {
         .send(text, { messageId, activeTurnBehavior: "steer" });
     },
   };
-  const outbox = new Outbox(dir, courier, async (deliveries, reason) => {
-    for (const { workspaceId, askId } of deliveries) {
-      const ask = askId ? store.get(workspaceId, askId) : undefined;
-      if (!ask || !OPEN_STATUSES.includes(ask.status)) continue;
-      // Gone: nobody will hear a click, but the human still has to see what it was waiting on.
-      // Failed (e.g. the agent's worktree was deleted): the click never arrived, so nobody is working
-      // on it. Hand it back with its buttons; a later click retries, and once the host archives the
-      // agent the gone path orphans the ask.
-      await store.update(workspaceId, ask.id, reason === "gone" ? { orphaned: true, status: "open" } : { status: "open" });
-    }
-  });
+  const outbox = new Outbox(dir, courier, handBackUndelivered(store));
   // Every human action on an ask, and every admin reassign/close, applied or refused, one JSON line each.
   const actLog = join(dir, "act-log.jsonl");
   // Every automatic open/in_progress flip, one JSON line each.

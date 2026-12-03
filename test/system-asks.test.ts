@@ -5,7 +5,8 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { listen } from "../server/listener";
 import { Outbox, type AgentState, type Courier } from "../server/outbox";
-import { AsksService } from "../server/service";
+import { RunStatus } from "../server/run-status";
+import { AsksService, handBackUndelivered } from "../server/service";
 import { AskStore } from "../server/store";
 import { SYSTEM_OWNER, SystemAsks } from "../server/system-asks";
 import { SystemReportStore, systemReportRoutes } from "../server/system-report-store";
@@ -66,6 +67,7 @@ let dir: string;
 let server: Server;
 let asks: AskStore;
 let courier: SilentCourier;
+let outbox: Outbox;
 let service: AsksService;
 
 async function post(report: unknown): Promise<number> {
@@ -82,7 +84,9 @@ beforeEach(async () => {
   dir = mkdtempSync(join(tmpdir(), "asks-system-asks-"));
   asks = new AskStore(dir);
   courier = new SilentCourier();
-  service = new AsksService(asks, new Outbox(dir, courier, async () => {}), async (agentId) => (agentId === AGENT ? WORKSPACE : null));
+  outbox = new Outbox(dir, courier, async () => {});
+  // The system owner is no Paseo agent, so the host reports it gone: exactly what let admin routes through before.
+  service = new AsksService(asks, outbox, async (agentId) => (agentId === AGENT ? WORKSPACE : null), undefined, undefined, undefined, async (agentId) => (agentId === AGENT ? "idle" : "gone"));
   server = await listen(dir, systemReportRoutes(new SystemReportStore(dir), new SystemAsks(asks)));
 });
 
@@ -264,5 +268,88 @@ describe("asks raised by upstream sync reports", () => {
     // Then
     expect(result.isError).toBe(true);
     expect(asks.get(WORKSPACE, closed.id)).toEqual(closed);
+  });
+
+  it("Given an open ask for an active alert When an admin closes it Then the close is refused and the ask stays open", async () => {
+    // Given
+    await post(ALERT);
+    const [raised] = asks.list(WORKSPACE);
+
+    // When
+    const closing = service.close({ workspaceId: WORKSPACE, id: raised!.id, reason: "owner gone", by: "cos-1" });
+
+    // Then
+    await expect(closing).rejects.toThrow("AskSystemOwnedError");
+    expect(asks.get(WORKSPACE, raised!.id)).toEqual(raised);
+  });
+
+  it("Given an open ask for an active alert When an admin reassigns it to a live agent Then the move is refused, no ask is created and nobody is messaged", async () => {
+    // Given
+    await post(ALERT);
+    const before = asks.list();
+
+    // When
+    const moving = service.reassign({ workspaceId: WORKSPACE, id: before[0]!.id, toAgentId: AGENT, reason: "take it", by: "cos-1" });
+
+    // Then
+    await expect(moving).rejects.toThrow("AskSystemOwnedError");
+    expect(asks.list()).toEqual(before);
+    expect(outbox.pending(AGENT)).toEqual([]);
+    expect(courier.sent).toEqual([]);
+  });
+
+  it("Given an open ask for an active alert When its owner id starts and ends a turn Then the ask stays open", async () => {
+    // Given
+    await post(ALERT);
+    const [raised] = asks.list(WORKSPACE);
+    const runStatus = new RunStatus(asks, () => {});
+
+    // When
+    await runStatus.turnStarted(SYSTEM_OWNER);
+    await runStatus.turnEnded(SYSTEM_OWNER);
+
+    // Then
+    expect(asks.get(WORKSPACE, raised!.id)).toEqual(raised);
+  });
+
+  it("Given a system ask in progress When its owner is released or stale asks are reopened Then it is unchanged", async () => {
+    // Given
+    const held = await asks.create({ workspaceId: WORKSPACE, ownerAgentId: SYSTEM_OWNER, systemKey: "k", kind: "action", title: "Alert", links: [], actions: [], status: "in_progress" });
+
+    // When
+    await service.releaseOwner(SYSTEM_OWNER);
+    await service.reopenStale(async () => false, new Date(Date.parse(held.updatedAt) + 7 * 86_400_000));
+
+    // Then
+    expect(asks.get(WORKSPACE, held.id)).toEqual(held);
+  });
+
+  it("Given an open ask for an active alert When a message naming it cannot be delivered Then the ask is not orphaned or changed", async () => {
+    // Given
+    await post(ALERT);
+    const [raised] = asks.list(WORKSPACE);
+
+    // When
+    await handBackUndelivered(asks)([{ id: "m1", agentId: SYSTEM_OWNER, workspaceId: WORKSPACE, askId: raised!.id, text: "x", createdAt: raised!.createdAt, state: "failed", attempts: 1 }], "gone");
+
+    // Then
+    expect(asks.get(WORKSPACE, raised!.id)).toEqual(raised);
+  });
+
+  it("Given an open ask for an active alert When the human marks it done and drops it at the same time Then one is refused and the first saved outcome stays", async () => {
+    // Given
+    await post(ALERT);
+    const [raised] = asks.list(WORKSPACE);
+
+    // When
+    const results = await Promise.allSettled([
+      service.act({ workspaceId: WORKSPACE, id: raised!.id, verb: "done", note: "fixed" }),
+      service.act({ workspaceId: WORKSPACE, id: raised!.id, verb: "drop", note: "ignore" }),
+    ]);
+
+    // Then
+    const saved = results.flatMap((result) => (result.status === "fulfilled" ? [result.value.ask] : []));
+    expect(saved).toHaveLength(1);
+    expect(asks.get(WORKSPACE, raised!.id)).toEqual(saved[0]);
   });
 });

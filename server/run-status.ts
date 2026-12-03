@@ -1,5 +1,6 @@
 import type { Ask } from "../shared/asks";
 import type { AskStore } from "./store";
+import { isSystemOwned } from "./system-asks";
 
 /** One line per automatic status flip. */
 export interface FlipLogEntry {
@@ -24,14 +25,14 @@ export class RunStatus {
   /** The owner started a turn: its open asks become automatically in_progress. */
   async turnStarted(agentId: string): Promise<void> {
     for (const ask of this.store.list()) {
-      if (ask.ownerAgentId === agentId && ask.status === "open") await this.flip(ask, "in_progress", true, "turn_started");
+      if (ask.ownerAgentId === agentId && ask.status === "open" && !isSystemOwned(ask)) await this.flip(ask, "in_progress", true, "turn_started");
     }
   }
 
   /** Turn end reopens only automatic in_progress, never a human send or explicit hold. */
   async turnEnded(agentId: string): Promise<void> {
     for (const ask of this.store.list()) {
-      if (ask.ownerAgentId === agentId && ask.status === "in_progress" && ask.autoStatus) {
+      if (ask.ownerAgentId === agentId && ask.status === "in_progress" && ask.autoStatus && !isSystemOwned(ask)) {
         await this.flip(ask, "open", false, "turn_ended");
       }
     }
@@ -43,7 +44,7 @@ export class RunStatus {
     for (const ask of this.store.list()) {
       const auto = ask.status === "in_progress" && ask.autoStatus;
       // An upstream sync ask has no agent behind it: it stays open until a report or the human closes it.
-      if (ask.systemKey || (ask.status !== "open" && !auto)) continue;
+      if (isSystemOwned(ask) || (ask.status !== "open" && !auto)) continue;
       const lookup = states.get(ask.ownerAgentId) ?? state(ask.ownerAgentId);
       states.set(ask.ownerAgentId, lookup);
       const running = (await lookup) === "running";

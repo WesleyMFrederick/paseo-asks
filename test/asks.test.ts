@@ -972,6 +972,17 @@ describe("asks", () => {
       expect(log).toHaveBeenCalledTimes(1);
       expect(log).toHaveBeenCalledWith(expect.objectContaining({ verb: "close", before: "done", error: expect.stringMatching(/^AskAlreadyClosedError: /) }));
     });
+
+    it("Given an ask whose owner is closed, When an admin close and the human's drop overlap, Then the human's drop is kept and the close is refused", async () => {
+      // Given
+      states.set(AGENT, "closed");
+      // When: the close is already waiting on the owner lookup when the human drops it
+      const closing = admin.close({ workspaceId: WS, id: "A1", reason: "superseded", by: "cos-1" });
+      const { ask: dropped } = await admin.act({ workspaceId: WS, id: "A1", verb: "drop", note: "not needed" });
+      // Then
+      await expect(closing).rejects.toBeInstanceOf(AskAlreadyClosedError);
+      expect(new AskStore(dir).get(WS, "A1")).toEqual(dropped);
+    });
   });
 });
 

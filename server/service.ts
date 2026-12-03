@@ -6,10 +6,11 @@ import { stuckReminder } from "../shared/prompts";
 import { isStale, needsReminder } from "./stuck";
 import { checkNotBundled } from "./bundle";
 import { callKey } from "../shared/timeline";
-import type { Delivery as OutboxDelivery, Outbox } from "./outbox";
-import type { AskStore, NewAsk } from "./store";
+import type { Delivery as OutboxDelivery, Outbox, UndeliverableReason } from "./outbox";
+import type { AskPatch, AskStore, NewAsk } from "./store";
 import type { PathCheck } from "./file-paths";
 import type { FlipLogEntry } from "./run-status";
+import { checkNotSystemOwned, isSystemOwned } from "./system-asks";
 
 const ADDRESS_REVIEW = `  - "CHANGES_REQUESTED": address the comments, or report what you will not change, and push. Then ask_update the same ask with a send action to re-request the review, not a Merge action.`;
 const HOLD_REVIEW = `  - "CHANGES_REQUESTED": the human decides when the review is worked. Do not start on it yourself: Paseo raises an "Address review comments on PR #N" ask, and its button sends you the work. Do not give your own asks an action that starts the review; that ask carries it. When its prompt arrives, address the comments, or report what you will not change, push, and ask_update the PR ask with a send action to re-request the review, not a Merge action. Comments on an approved PR raise no such ask: list them in the PR ask's body and add an "Address review comments" send action next to Merge.`;
@@ -321,17 +322,17 @@ export class AsksService {
           message = `${head} "${action.label}": ${action.prompt ?? action.label}.${noted} When it is done, call ask_resolve for ${ask.id}.${watched}`;
         } else {
           const outcome = { actionId: action.id, label: action.label, note, by: "human" as const, at };
-          next = await this.store.update(ask.workspaceId, ask.id, { status: "done", outcome });
+          next = await this.updateOpen(ask, () => ({ status: "done", outcome }));
           message = `${head} resolved: ${action.label}.${noted}`;
         }
         break;
       }
       case "done":
-        next = await this.store.update(ask.workspaceId, ask.id, { status: "done", outcome: { note, by: "human", at } });
+        next = await this.updateOpen(ask, () => ({ status: "done", outcome: { note, by: "human", at } }));
         message = `${head} marked done by the human.${noted}`;
         break;
       case "drop":
-        next = await this.store.update(ask.workspaceId, ask.id, { status: "dropped", outcome: { note, by: "human", at } });
+        next = await this.updateOpen(ask, () => ({ status: "dropped", outcome: { note, by: "human", at } }));
         message = `${head} dropped by the human; do not pursue it.${noted}`;
         break;
       case "reply":
@@ -339,10 +340,8 @@ export class AsksService {
         if (ask.systemKey) throw new Error(`${ask.id} comes from the upstream sync, which reads no replies; mark it done or drop it`);
         // Answered, so the next move is the agent's: leave "waiting on you" now rather than when the agent gets to it.
         // New options from the agent release the hold. Automatic in-progress asks have not been answered yet either.
-        next = await this.store.update(
-          ask.workspaceId,
-          ask.id,
-          ask.status === "open" || ask.autoStatus ? { status: "in_progress", autoStatus: false, outcome: { note, by: "human", at } } : {},
+        next = await this.updateOpen(ask, (current) =>
+          current.status === "open" || current.autoStatus ? { status: "in_progress", autoStatus: false, outcome: { note, by: "human", at } } : {},
         );
         message = `${head} reply from the human: "${note}". Update or resolve ${ask.id} accordingly.`;
         break;
@@ -353,6 +352,18 @@ export class AsksService {
     await this.outbox.flush(ask.ownerAgentId);
     const state = this.outbox.state(sent.id);
     return { ask: next, delivery: state === "sent" ? "sent" : state === "pending" ? "queued" : "nobody" };
+  }
+
+  /**
+   * Check the ask is still open and write the change under the store lock: of two overlapping closes, the first saved
+   * outcome wins and the other is refused before anything is sent.
+   */
+  private async updateOpen(ask: Ask, change: (current: Ask) => AskPatch, closed = (current: Ask) => new Error(`${current.id} is already ${current.status}; nothing was changed or sent`)): Promise<Ask> {
+    const next = await this.store.updateWith(ask.workspaceId, ask.id, (current) => {
+      if (!OPEN_STATUSES.includes(current.status)) throw closed(current);
+      return change(current);
+    });
+    return next!;
   }
 
   /**
@@ -402,7 +413,7 @@ export class AsksService {
 
   /** Hand the owner's in-progress asks back to the human: it is gone, so nobody is working on them. */
   async releaseOwner(agentId: string): Promise<Ask[]> {
-    const held = this.store.list().filter((ask) => ask.ownerAgentId === agentId && ask.status === "in_progress");
+    const held = this.store.list().filter((ask) => ask.ownerAgentId === agentId && ask.status === "in_progress" && !isSystemOwned(ask));
     return Promise.all(held.map((ask) => this.store.update(ask.workspaceId, ask.id, { status: "open", autoStatus: false })));
   }
 
@@ -411,7 +422,7 @@ export class AsksService {
     const running = new Map<string, boolean>();
     const reopened: Ask[] = [];
     for (const ask of this.store.list()) {
-      if (ask.status !== "in_progress") continue;
+      if (ask.status !== "in_progress" || isSystemOwned(ask)) continue;
       if (!running.has(ask.ownerAgentId)) running.set(ask.ownerAgentId, await isRunning(ask.ownerAgentId).catch(() => true));
       if (isStale(ask, now, running.get(ask.ownerAgentId)!)) {
         const updated = await this.store.flipStatus(ask, "open", false);
@@ -459,6 +470,7 @@ export class AsksService {
     const seen: { ownerState?: OwnerState } = {};
     try {
       const ask = this.requireOpen(workspaceId, id);
+      checkNotSystemOwned(ask);
       const old = ask.ownerAgentId;
       seen.ownerState = await this.ownerState(old);
       this.requireOwnerClosed(ask, seen.ownerState);
@@ -491,9 +503,12 @@ export class AsksService {
     const seen: { ownerState?: OwnerState } = {};
     try {
       const ask = this.requireOpen(workspaceId, id);
+      checkNotSystemOwned(ask);
       seen.ownerState = await this.ownerState(ask.ownerAgentId);
       this.requireOwnerClosed(ask, seen.ownerState);
-      const closed = await this.store.update(workspaceId, id, { status: "done", outcome: { note: reason, by: "agent", at: new Date().toISOString() } });
+      // The owner lookup is async: a human may have closed the ask meanwhile, and that outcome must stand.
+      const closed = await this.updateOpen(ask, () => ({ status: "done", outcome: { note: reason, by: "agent", at: new Date().toISOString() } }), () =>
+        new AskAlreadyClosedError(`${workspaceId}/${id} was closed while this request waited. Nothing was changed.`));
       this.log({ at: new Date().toISOString(), ...base, ownerAgentId: ask.ownerAgentId, ownerState: seen.ownerState, before: ask.status, after: closed.status });
       return { ask: closed };
     } catch (error) {
@@ -602,11 +617,20 @@ export class AsksService {
   }
 }
 
-/** Asks raised by the upstream sync close on a clearing report or by the human; an agent may not change them (A30). */
-function checkNotSystemOwned(ask: Ask): void {
-  if (ask.systemKey) {
-    throw new Error(`${ask.id} was raised by the upstream sync: a later report or the human closes it. Leave it as it is.`);
-  }
+/**
+ * The outbox could not deliver: hand each named ask back to the human, orphaned when its owner is gone. Gone: nobody
+ * will hear a click, but the human still has to see what it was waiting on. Failed (e.g. the agent's worktree was
+ * deleted): the click never arrived, so nobody is working on it; a later click retries, and once the host archives
+ * the agent the gone path orphans the ask. Upstream sync asks are left alone.
+ */
+export function handBackUndelivered(store: AskStore) {
+  return async (deliveries: OutboxDelivery[], reason: UndeliverableReason): Promise<void> => {
+    for (const { workspaceId, askId } of deliveries) {
+      const ask = askId ? store.get(workspaceId, askId) : undefined;
+      if (!ask || !OPEN_STATUSES.includes(ask.status) || isSystemOwned(ask)) continue;
+      await store.update(workspaceId, ask.id, reason === "gone" ? { orphaned: true, status: "open" } : { status: "open" });
+    }
+  };
 }
 
 function checkActions(actions: z.output<typeof ActionInput>[]): void {

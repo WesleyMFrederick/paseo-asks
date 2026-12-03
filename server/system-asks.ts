@@ -1,4 +1,4 @@
-import { OPEN_STATUSES } from "../shared/asks";
+import { OPEN_STATUSES, type Ask } from "../shared/asks";
 import { closingRuns, reportKey, statusRows, type StoredReport } from "../shared/system-report";
 import type { AskStore } from "./store";
 
@@ -6,11 +6,32 @@ import type { AskStore } from "./store";
 export const SYSTEM_OWNER = "system:upstream-sync";
 
 /**
+ * The one guard on asks the upstream sync raised: only its later reports (SystemAsks) and the human's Mark done or
+ * Drop change their status or owner (A30). Request routes refuse with `checkNotSystemOwned`; background sweeps skip
+ * the asks `isSystemOwned` names.
+ */
+export function isSystemOwned(ask: Ask): boolean {
+  return Boolean(ask.systemKey);
+}
+
+/** The ask came from the upstream sync; an agent, admin or sweep tried to change it. */
+export class AskSystemOwnedError extends Error {
+  override readonly name = "AskSystemOwnedError";
+  constructor(ask: Ask) {
+    super(`AskSystemOwnedError: ${ask.id} was raised by the upstream sync: a later report or the human closes it. Leave it as it is. Nothing was changed.`);
+  }
+}
+
+export function checkNotSystemOwned(ask: Ask): void {
+  if (isSystemOwned(ask)) throw new AskSystemOwnedError(ask);
+}
+
+/**
  * One ask per upstream sync report that needs the human (an alert, or a run report on the `ask` surface), keyed by the
  * report's run id or alert key. Routine reports stay in the status view only. The ask closes itself once the status
  * view no longer shows the report as needing the human: a run closed the alert, or a newer report of the run left the
- * `ask` surface (so a run awaiting review closes only on its approval or clearing report). An ask the human (or an
- * agent) closed is never reopened; one the plugin closed reopens when its key needs the human again. Never starts or
+ * `ask` surface (so a run awaiting review closes only on its approval or clearing report). An ask the human closed is
+ * never reopened; one the plugin closed reopens when its key needs the human again. Never starts or
  * messages an agent.
  */
 export class SystemAsks {
