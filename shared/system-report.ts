@@ -72,6 +72,8 @@ const BlockReason = z.enum([
   "branch-checked-out-elsewhere",
   "offline",
 ]);
+/** Blocks that leave the checkout untouched; a run with one must finish `blocked` or `partial` (the canonical rule). */
+const CHECKOUT_BLOCK_REASONS = ["dirty-checkout", "git-operation-in-progress", "head-drift", "path-collision"] as const;
 
 /** A held stage's admission: never `not-heavy` or `granted`. */
 const HeldAdmission = z.union([
@@ -111,7 +113,10 @@ export const NextStepSchema = z.union([
 ]);
 export type NextStep = z.infer<typeof NextStepSchema>;
 
-/** A run's report, derived from its receipt; ordered within a run by `seq`. `surface` is `ask` only with a USER next step. */
+/**
+ * A run's report, derived from its receipt; ordered within a run by `seq`. `surface` is `ask` only with a USER next step.
+ * A finished outcome with a checkout block must be `blocked` or `partial`, as the canonical schema requires.
+ */
 export const RunReportSchema = z
   .strictObject({
     kind: z.literal("run"),
@@ -132,6 +137,10 @@ export const RunReportSchema = z
     logPath: NonEmptyString,
   })
   .superRefine((report, ctx) => {
+    if ((FINISHED_OUTCOMES as readonly string[]).includes(report.state) && report.state !== "blocked" && report.state !== "partial" &&
+      report.stages.some((stage) => stage.status === "blocked" && (CHECKOUT_BLOCK_REASONS as readonly string[]).includes(stage.reason))) {
+      ctx.addIssue({ code: "custom", path: ["state"], message: "a checkout block requires a blocked or partial outcome" });
+    }
     if (report.surface === "ask" && report.next.actor !== "USER") {
       ctx.addIssue({ code: "custom", path: ["surface"], message: "surface ask needs a USER next step" });
     } else if (!report.runId.startsWith(`${report.repo}:${report.mode}:${report.pacificDate}:`)) {

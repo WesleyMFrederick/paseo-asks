@@ -11,6 +11,7 @@ import { SYSTEM_OWNER, SystemAsks } from "../server/system-asks";
 import { SystemReportStore, systemReportRoutes } from "../server/system-report-store";
 
 const WORKSPACE = "wks_upstream";
+const AGENT = "agent-in-upstream";
 const SHA_A = "a".repeat(40);
 const ALERT = {
   kind: "alert",
@@ -81,7 +82,7 @@ beforeEach(async () => {
   dir = mkdtempSync(join(tmpdir(), "asks-system-asks-"));
   asks = new AskStore(dir);
   courier = new SilentCourier();
-  service = new AsksService(asks, new Outbox(dir, courier, async () => {}), async () => null);
+  service = new AsksService(asks, new Outbox(dir, courier, async () => {}), async (agentId) => (agentId === AGENT ? WORKSPACE : null));
   server = await listen(dir, systemReportRoutes(new SystemReportStore(dir), new SystemAsks(asks)));
 });
 
@@ -200,5 +201,68 @@ describe("asks raised by upstream sync reports", () => {
     // Then
     const open = asks.list(WORKSPACE).filter((ask) => ask.status === "open");
     expect(open.map((ask) => ask.systemKey)).toEqual(["paseo:live:2026-12-03:stale-candidate"]);
+  });
+
+  it("Given the human marks an alert's ask done while a newer report is applied from an earlier read When the update lands Then the ask stays done with the human's outcome", async () => {
+    // Given
+    await post(ALERT);
+    const stale = asks.list(WORKSPACE);
+    const { ask: closed } = await service.act({ workspaceId: WORKSPACE, id: stale[0]!.id, verb: "done" });
+    const list = asks.list.bind(asks);
+    asks.list = (workspaceId) => (workspaceId === WORKSPACE ? stale : list(workspaceId));
+
+    // When
+    await post({ ...ALERT, detectedAt: "2026-12-03T11:50:00Z" });
+
+    // Then
+    asks.list = list;
+    const [ask] = asks.list(WORKSPACE);
+    expect(ask!.status).toBe("done");
+    expect(ask!.outcome).toEqual(closed.outcome);
+  });
+
+  it("Given the human drops an alert's ask while a clearing run is applied from an earlier read When the close lands Then the ask stays dropped with the human's outcome", async () => {
+    // Given
+    await post(ALERT);
+    const stale = asks.list(WORKSPACE);
+    const { ask: dropped } = await service.act({ workspaceId: WORKSPACE, id: stale[0]!.id, verb: "drop" });
+    const list = asks.list.bind(asks);
+    asks.list = (workspaceId) => (workspaceId === WORKSPACE ? stale : list(workspaceId));
+
+    // When
+    await post(RUN);
+
+    // Then
+    asks.list = list;
+    const [ask] = asks.list(WORKSPACE);
+    expect(ask!.status).toBe("dropped");
+    expect(ask!.outcome).toEqual(dropped.outcome);
+  });
+
+  it("Given an open ask for an active alert When an agent in the workspace resolves it Then the call is refused and the ask stays open", async () => {
+    // Given
+    await post(ALERT);
+    const [raised] = asks.list(WORKSPACE);
+
+    // When
+    const result = await service.callTool(AGENT, "ask_resolve", { id: raised!.id, note: "looks fine" });
+
+    // Then
+    expect(result.isError).toBe(true);
+    expect(result.text).toContain("upstream sync");
+    expect(asks.get(WORKSPACE, raised!.id)).toEqual(raised);
+  });
+
+  it("Given the human marked an alert's ask done When an agent reopens it with ask_update Then the call is refused and the ask stays done", async () => {
+    // Given
+    await post(ALERT);
+    const { ask: closed } = await service.act({ workspaceId: WORKSPACE, id: asks.list(WORKSPACE)[0]!.id, verb: "done" });
+
+    // When
+    const result = await service.callTool(AGENT, "ask_update", { id: closed.id, status: "open" });
+
+    // Then
+    expect(result.isError).toBe(true);
+    expect(asks.get(WORKSPACE, closed.id)).toEqual(closed);
   });
 });

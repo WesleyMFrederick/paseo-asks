@@ -38,10 +38,13 @@ export class SystemAsks {
         await this.store.create({ workspaceId, ownerAgentId: SYSTEM_OWNER, systemKey: key, kind: "action", ...content, links: [], actions: [], status: "open" });
         continue;
       }
-      const open = OPEN_STATUSES.includes(ask.status);
-      if (!open && ask.outcome?.by !== "system") continue;
-      if (open && ask.title === content.title && ask.body === content.body) continue;
-      await this.store.update(workspaceId, ask.id, { ...content, status: "open", outcome: undefined });
+      // Decided under the store lock: a human closing the ask meanwhile must win over this report.
+      await this.store.updateWith(workspaceId, ask.id, (current) => {
+        const open = OPEN_STATUSES.includes(current.status);
+        if (!open && current.outcome?.by !== "system") return null;
+        if (open && current.title === content.title && current.body === content.body) return null;
+        return { ...content, status: "open", outcome: undefined };
+      });
     }
     const closing = closingRuns(stored);
     for (const ask of asks) {
@@ -53,7 +56,8 @@ export class SystemAsks {
         : report?.kind === "run"
           ? `Cleared: run report ${report.seq} is ${report.state} and no longer waits on you.`
           : "Cleared: its report no longer waits on you.";
-      await this.store.update(workspaceId, ask.id, { status: "done", outcome: { note, by: "system", at: new Date().toISOString() } });
+      const outcome = { note, by: "system" as const, at: new Date().toISOString() };
+      await this.store.updateWith(workspaceId, ask.id, (current) => (OPEN_STATUSES.includes(current.status) ? { status: "done", outcome } : null));
     }
   }
 }

@@ -69,18 +69,32 @@ export class AskStore {
     return this.mutate(workspaceId, (file) => {
       const index = file.asks.findIndex((ask) => ask.id === id);
       if (index < 0) throw new Error(`No ask ${id} in this workspace`);
-      const current = file.asks[index]!;
-      const next: Ask = {
-        ...current,
-        ...patch,
-        // New links naming a different (or no) PR make the cached snapshot stale; an explicit `pr` in the patch wins.
-        ...(patch.links !== undefined && !Object.hasOwn(patch, "pr") && prUrlOf({ links: patch.links }) !== prUrlOf(current) ? { pr: undefined } : {}),
-        actions: patch.actions ? withIds(patch.actions) : current.actions,
-        updatedAt: touch ? this.now().toISOString() : current.updatedAt,
-      };
-      file.asks[index] = next;
-      return next;
+      return this.patch(file, index, patch, touch);
     });
+  }
+
+  /** Decide the patch from the ask as it is under the workspace lock; `null` leaves it unchanged and returns null. */
+  updateWith(workspaceId: string, id: string, change: (current: Ask) => AskPatch | null): Promise<Ask | null> {
+    return this.mutate(workspaceId, (file) => {
+      const index = file.asks.findIndex((ask) => ask.id === id);
+      if (index < 0) throw new Error(`No ask ${id} in this workspace`);
+      const patch = change(file.asks[index]!);
+      return patch ? this.patch(file, index, patch, true) : null;
+    });
+  }
+
+  private patch(file: WorkspaceFile, index: number, patch: AskPatch, touch: boolean): Ask {
+    const current = file.asks[index]!;
+    const next: Ask = {
+      ...current,
+      ...patch,
+      // New links naming a different (or no) PR make the cached snapshot stale; an explicit `pr` in the patch wins.
+      ...(patch.links !== undefined && !Object.hasOwn(patch, "pr") && prUrlOf({ links: patch.links }) !== prUrlOf(current) ? { pr: undefined } : {}),
+      actions: patch.actions ? withIds(patch.actions) : current.actions,
+      updatedAt: touch ? this.now().toISOString() : current.updatedAt,
+    };
+    file.asks[index] = next;
+    return next;
   }
 
   /** Compare under the workspace lock; an asynchronous owner lookup must not undo newer human or owner changes. */

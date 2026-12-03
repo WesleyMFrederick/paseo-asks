@@ -173,6 +173,30 @@ describe("POST /system-report", () => {
     expect(store.list(WORKSPACE)).toEqual([]);
   });
 
+  it("Given a run report marked synced whose checkout stage was blocked by a dirty checkout When it is posted Then it is refused, as the canonical schema refuses it", async () => {
+    // Given
+    const report = { ...RUN, state: "synced", stages: [{ stage: "fetch", status: "blocked", reason: "dirty-checkout" }] };
+
+    // When
+    const { status, json } = await post({ workspaceId: WORKSPACE, report });
+
+    // Then
+    expect(status).toBe(400);
+    expect(json.error).toContain("a checkout block requires a blocked or partial outcome");
+    expect(store.list(WORKSPACE)).toEqual([]);
+  });
+
+  it("Given a run report marked partial whose checkout stage was blocked When it is posted Then it is stored", async () => {
+    // Given
+    const report = { ...RUN, state: "partial", stages: [{ stage: "fetch", status: "blocked", reason: "dirty-checkout" }] };
+
+    // When
+    const { status } = await post({ workspaceId: WORKSPACE, report });
+
+    // Then
+    expect(status).toBe(200);
+  });
+
   it("Given an alert that carries a run id instead of an alert key When it is posted Then it is refused", async () => {
     // Given
     const { alertKey: _alertKey, ...rest } = ALERT;

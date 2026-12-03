@@ -211,7 +211,9 @@ export class AsksService {
         }
         case "ask_update": {
           const { id, ...patch } = UpdateInput.parse(args);
-          this.checkStillWaiting(this.find(workspaceId, agentId, id), agentId);
+          const target = this.find(workspaceId, agentId, id);
+          checkNotSystemOwned(target);
+          this.checkStillWaiting(target, agentId);
           const paths = await this.paths(this.find(workspaceId, agentId, id).workspaceId, patch.body);
           if (patch.body !== undefined) patch.body = paths.body;
           // Read again after the path check (git, seconds): a human click meanwhile must not be overwritten.
@@ -248,6 +250,7 @@ export class AsksService {
         case "ask_resolve": {
           const { id, actionId, note } = ResolveInput.parse(args);
           const ask = this.find(workspaceId, agentId, id);
+          checkNotSystemOwned(ask);
           this.checkStillWaiting(ask, agentId);
           const label = actionId ? ask.actions.find((action) => action.id === actionId)?.label : undefined;
           const outcome = { actionId, label, note, by: "agent" as const, at: new Date().toISOString() };
@@ -596,6 +599,13 @@ export class AsksService {
     const ask = this.store.get(workspaceId, id);
     if (!ask) throw new Error(`No ask ${id} in this workspace`);
     return ask;
+  }
+}
+
+/** Asks raised by the upstream sync close on a clearing report or by the human; an agent may not change them (A30). */
+function checkNotSystemOwned(ask: Ask): void {
+  if (ask.systemKey) {
+    throw new Error(`${ask.id} was raised by the upstream sync: a later report or the human closes it. Leave it as it is.`);
   }
 }
 
