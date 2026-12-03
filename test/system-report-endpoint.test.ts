@@ -46,6 +46,7 @@ const ALERT = {
 let dir: string;
 let server: Server;
 let store: SystemReportStore;
+let clock: Date;
 
 type Reply = { result?: string; key?: string; error?: string };
 
@@ -62,7 +63,8 @@ async function post(body: unknown): Promise<{ status: number; json: Reply }> {
 
 beforeEach(async () => {
   dir = mkdtempSync(join(tmpdir(), "asks-system-report-"));
-  store = new SystemReportStore(dir);
+  clock = new Date("2026-12-03T12:00:00Z");
+  store = new SystemReportStore(dir, () => clock);
   server = await listen(dir, systemReportRoutes(store));
 });
 
@@ -228,6 +230,21 @@ describe("POST /system-report", () => {
     expect(statusRows(store.list(WORKSPACE)).map((row) => row.key)).toEqual(["paseo:live:2026-12-03:1", alert.alertKey]);
   });
 
+  it("Given a missed-run alert at 11:35 When a retryable run report with no start or progress time arrives at 11:40 Then the alert leaves the view", async () => {
+    // Given
+    const alert = { ...ALERT, alertKey: "paseo:live:2026-12-03:missed-run", repo: "paseo", pacificDate: "2026-12-03", detectedAt: "2026-12-03T11:35:00Z" };
+    await post({ workspaceId: WORKSPACE, report: alert });
+    const { startedAt: _started, lastProgressAt: _progress, ...retryable } = { ...RUN, state: "retryable", stages: [] };
+
+    // When
+    clock = new Date("2026-12-03T11:40:00Z");
+    const { json } = await post({ workspaceId: WORKSPACE, report: retryable });
+
+    // Then
+    expect(json.result).toBe("stored");
+    expect(statusRows(store.list(WORKSPACE)).map((row) => row.key)).toEqual(["paseo:live:2026-12-03:1"]);
+  });
+
   it("Given an alert detected at a whole second When the same alert is detected 100 ms later Then the later detection replaces it", async () => {
     // Given
     await post({ workspaceId: WORKSPACE, report: { ...ALERT, detectedAt: "2026-12-03T12:00:00Z" } });
@@ -241,6 +258,34 @@ describe("POST /system-report", () => {
     // Then
     expect(json.result).toBe("stored");
     expect(statusRows(store.list(WORKSPACE)).map((row) => row.path)).toEqual(["/state/receipts/live/oh-my-pi/2026-12-02-b.json"]);
+  });
+
+  it("Given an alert detected at a whole second in Z form When the same alert is detected 100 ms later in +00:00 form Then it is accepted and replaces the earlier one", async () => {
+    // Given
+    await post({ workspaceId: WORKSPACE, report: { ...ALERT, detectedAt: "2026-12-03T12:00:00Z" } });
+
+    // When
+    const { status, json } = await post({
+      workspaceId: WORKSPACE,
+      report: { ...ALERT, detectedAt: "2026-12-03T12:00:00.100+00:00", evidencePath: "/state/receipts/live/oh-my-pi/2026-12-02-b.json" },
+    });
+
+    // Then
+    expect(status).toBe(200);
+    expect(json.result).toBe("stored");
+    expect(statusRows(store.list(WORKSPACE)).map((row) => row.path)).toEqual(["/state/receipts/live/oh-my-pi/2026-12-02-b.json"]);
+  });
+
+  it("Given an alert detected at 12:00:00.100Z When the same alert detected at 12:00:00+00:00 arrives Then it is dropped as stale", async () => {
+    // Given
+    await post({ workspaceId: WORKSPACE, report: { ...ALERT, detectedAt: "2026-12-03T12:00:00.100Z" } });
+
+    // When
+    const { json } = await post({ workspaceId: WORKSPACE, report: { ...ALERT, detectedAt: "2026-12-03T12:00:00+00:00", evidencePath: "/x.json" } });
+
+    // Then
+    expect(json.result).toBe("stale");
+    expect(statusRows(store.list(WORKSPACE)).map((row) => row.path)).toEqual([ALERT.evidencePath]);
   });
 
   it("Given reports for one workspace When another workspace's view is read Then it shows none of them", async () => {

@@ -10,7 +10,7 @@ import { z } from "zod";
 const SHA256_PATTERN = /^[0-9a-f]{64}$/;
 const SHA_PATTERN = /^[0-9a-f]{40}$/;
 const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
-const INSTANT_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?Z$/;
+const INSTANT_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|\+00:00)$/;
 const RUN_ID_PATTERN = /^(oh-my-pi|paseo):(shadow|live):(\d{4}-\d{2}-\d{2}):(\d+)$/;
 const ALERT_KEY_PATTERN = /^(oh-my-pi|paseo):(shadow|live):(\d{4}-\d{2}-\d{2}):(missed-run|stale-candidate|stuck-lock)$/;
 const STAGE_ORDER = ["fetch", "publish-main", "local-main", "dev"] as const;
@@ -30,16 +30,20 @@ function isInstant(value: string): boolean {
 }
 
 /**
- * Orders two accepted instants. Their fractional seconds may differ in precision (`…:00Z` vs `…:00.100Z`), so plain
- * string order is wrong; pad both to nanoseconds instead of parsing, which would drop digits past milliseconds.
+ * Orders two accepted instants. They may differ in UTC suffix (`Z` vs `+00:00`) and in fractional precision
+ * (`…:00Z` vs `…:00.100Z`), so plain string order is wrong. Drop the suffix and pad both fractions to the same length
+ * instead of parsing, which would drop digits past milliseconds.
  */
 export function compareInstants(a: string, b: string): number {
-  const padded = (value: string) => {
-    const [seconds, fraction = ""] = value.slice(0, -1).split(".");
-    return `${seconds}.${fraction.padEnd(9, "0")}`;
+  const split = (value: string) => {
+    const [seconds, fraction = ""] = value.replace(/(Z|\+00:00)$/, "").split(".");
+    return { seconds, fraction };
   };
-  const [left, right] = [padded(a), padded(b)];
-  return left < right ? -1 : left > right ? 1 : 0;
+  const [left, right] = [split(a), split(b)];
+  const width = Math.max(left.fraction.length, right.fraction.length);
+  const l = `${left.seconds}.${left.fraction.padEnd(width, "0")}`;
+  const r = `${right.seconds}.${right.fraction.padEnd(width, "0")}`;
+  return l < r ? -1 : l > r ? 1 : 0;
 }
 
 const NonEmptyString = z.string().min(1);
@@ -49,7 +53,7 @@ const RepoId = z.enum(["oh-my-pi", "paseo"]);
 const Mode = z.enum(["shadow", "live"]);
 const Sha = z.string().regex(SHA_PATTERN, "must be a 40-character lowercase hex commit id");
 const PacificDate = z.string().regex(DATE_PATTERN, "must be YYYY-MM-DD").refine(isRealDate, "must be a real calendar date");
-const Instant = z.string().refine(isInstant, "must be a UTC ISO 8601 timestamp ending in Z");
+const Instant = z.string().refine(isInstant, "must be a UTC ISO 8601 timestamp using Z or +00:00");
 const RunId = z.string().refine((value) => isRealDate(RUN_ID_PATTERN.exec(value)?.[3]), "must be <repo>:<shadow|live>:<YYYY-MM-DD>:<attempt>");
 const AlertKey = z
   .string()
@@ -232,16 +236,18 @@ function nextLine(next: NextStep): string {
 
 /**
  * The status view's rows, newest date first. A run report for a repo, mode and date closes that date's alerts
- * detected by the run's latest moment (last progress, else start, else expected time), so they leave the view; an
- * alert detected later is a new problem and stays. Within one run only its latest report is stored.
+ * detected by the run's latest moment, so they leave the view; an alert detected later is a new problem and stays.
+ * The latest moment is the run's last progress, else its start; a report with neither (retryable, missed) uses the
+ * time Paseo received it, never the scheduled time, which comes before any alert. Within one run only its latest
+ * report is stored.
  */
 export function statusRows(stored: readonly StoredReport[]): StatusRow[] {
   const reports = stored.map((entry) => entry.report);
   const day = (report: Report) => `${report.repo}:${report.mode}:${report.pacificDate}`;
   const ranUntil = new Map<string, string>();
-  for (const report of reports) {
+  for (const { report, receivedAt } of stored) {
     if (report.kind !== "run") continue;
-    const latest = report.lastProgressAt ?? report.startedAt ?? report.expectedAt;
+    const latest = report.lastProgressAt ?? report.startedAt ?? receivedAt;
     const known = ranUntil.get(day(report));
     if (!known || compareInstants(latest, known) > 0) ranUntil.set(day(report), latest);
   }
