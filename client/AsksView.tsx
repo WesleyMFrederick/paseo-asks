@@ -119,8 +119,15 @@ function AskSections(props: {
  * One agent's asks (its own and those relayed to it), a Refresh that asks it to bring them up to date, and an Open wide
  * to the Asks panel when given, for the composer pill's popover. The newest relay's asks start expanded.
  */
-export function AgentAsks(props: { theme: PluginTheme; compact: boolean; workspaceId: string; agentId: string; onOpenWide?: () => void }) {
-  const { theme, compact, workspaceId, agentId, onOpenWide } = props;
+export function AgentAsks(props: {
+  theme: PluginTheme;
+  compact: boolean;
+  workspaceId: string;
+  agentId: string;
+  onOpenWide?: () => void;
+  openAgent?: (agentId: string) => void;
+}) {
+  const { theme, compact, workspaceId, agentId, onOpenWide, openAgent } = props;
   const styles = useMemo(() => makeStyles(theme, compact), [theme, compact]);
   // Every workspace: relayed asks can live in another one.
   const asks = useAsks();
@@ -153,6 +160,7 @@ export function AgentAsks(props: { theme: PluginTheme; compact: boolean; workspa
         asks={listed}
         styles={styles}
         theme={theme}
+        openAgent={openAgent}
         initialExpanded={expanded}
         placeOf={(ask) => (ask.workspaceId === workspaceId ? undefined : (names?.[ask.workspaceId] ?? ask.workspaceId))}
       />

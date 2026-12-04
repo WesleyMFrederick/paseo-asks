@@ -63,13 +63,20 @@ function SidebarItem({ theme, currentScreen, openScreen }: PluginSidebarItemProp
   );
 }
 
-/** The pill's popover. Paseo caps plugin popovers at 420 wide, so on wide layouts it offers the Asks panel, which has the room. */
+/**
+ * The pill's popover. Paseo caps plugin popovers at 420 wide, so on wide layouts it offers the Asks panel, which has the room.
+ * Popovers get no navigation, so Open chat closes it and goes through the `goto` screen.
+ */
 function pillPopover(client: PluginClientContext) {
   return function PillPopover({ theme, layout, workspaceId, close, ...context }: PluginButtonContentProps) {
     if (context.context !== "agent") return null;
     const openWide = () => {
       close();
       client.openPanel("asks", { workspaceId, agentId: context.agentId });
+    };
+    const openAgent = (agentId: string) => {
+      close();
+      client.openScreen({ screenId: "goto", params: { agentId } });
     };
     return (
       <AgentAsks
@@ -78,6 +85,7 @@ function pillPopover(client: PluginClientContext) {
         workspaceId={workspaceId}
         agentId={context.agentId}
         onOpenWide={layout.compact ? undefined : openWide}
+        openAgent={openAgent}
       />
     );
   };
