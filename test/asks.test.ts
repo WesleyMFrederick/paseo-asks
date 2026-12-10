@@ -696,7 +696,7 @@ describe("asks", () => {
     resume("idle");
     await reconcile;
     // Then
-    expect(store.get(WS, "A1")).toMatchObject({ status: "in_progress", autoStatus: false });
+    expect(store.get(WS, "A1")).toMatchObject({ status: "in_progress", autoStatus: true, sentAt: expect.any(String) });
     expect(visibleActions(store.get(WS, "A1")!)).toEqual([]);
     await expect(service.act({ workspaceId: WS, id: "A1", verb: "action", actionId: "a1" })).rejects.toThrow(/already sent/);
     expect(courier.sent).toHaveLength(1);

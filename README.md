@@ -11,7 +11,7 @@ Asks is a [Paseo](https://paseo.sh) plugin. It lifts what your agents need from 
 ## What you can do with an ask
 
 - **Pick an option.** A decision's options are buttons, and the agent's recommendation is starred. The agent gets `[asks] A3 resolved: b: squash-only`.
-- **Hand work back.** A PR or follow-up offers actions such as "Merge (squash)". Pressing one sends the agent that exact instruction and shows the ask as *in progress* until the agent closes it.
+- **Hand work back.** A PR or follow-up offers actions such as "Merge (squash)". Pressing one sends the agent that exact instruction and shows the ask as *in progress* until the agent has received it and finished the turn that handles it (or closes the ask).
 - **Reply, mark done, or drop.** A note can go along with any of these.
 - **Discuss.** Opens a side chat about this one ask. It's a child of the main agent, starts read-only (plan mode), and already knows the ask and the main agent's latest reply. Talk it through there. When you settle it, the side chat closes the ask, and the main agent gets the outcome as one message: `[asks] A3 resolved in a side chat: … Summary: …`. Only the main agent ever changes the checkout.
 - **Open chat.** Jumps to the agent that raised the ask.
@@ -81,7 +81,7 @@ Configure it with `wake.json` in the data folder (`~/.paseo/plugin-data/asks/wak
 
 An ask is `in_progress` while the agent that raised it runs a turn, and `open` while that agent is idle. The plugin sets this itself from the agent's turn events (and re-checks every 20 s to catch missed events and plugin reloads), so agents never flip `open`/`in_progress` by hand. A new ask starts `in_progress`, because its owner is mid-turn when it creates it.
 
-The `autoStatus` flag on an ask marks an `in_progress` the plugin set, which it may set back to `open`. A human **send** action, or the owner explicitly choosing `in_progress` for work that spans turns, clears the flag, and the ask stays `in_progress` until someone changes it. Automatic flips compare the status and flag again inside the store lock, so an owner-state lookup that began before a human send cannot overwrite it.
+The `autoStatus` flag on an ask marks an `in_progress` the plugin set, which it may set back to `open`. A human **send** action sets it too, with `sentAt`: the ask stays `in_progress`, its send actions hidden and a second send refused, while the message waits in the outbox; once the owner has it, the end of the owner's turn (or a reconcile that finds the owner idle) opens the ask and clears `sentAt`. The owner explicitly choosing `in_progress` for work that spans turns clears the flag, and the ask stays `in_progress` until someone changes it. Automatic flips compare the status, flag and `sentAt` again inside the store lock, so an owner-state lookup that began before a human send cannot overwrite it.
 
 Every automatic flip is one JSON line in `status-flip-log.jsonl` in the data folder (`~/.paseo/plugin-data/asks/`): `{ at, cause, workspaceId, askId, ownerAgentId, from, to }`, where `cause` is `turn_started`, `turn_ended`, `owner_call` or `reconcile`.
 

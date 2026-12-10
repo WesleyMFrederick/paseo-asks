@@ -2,10 +2,11 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
-import { Outbox, type Courier } from "../server/outbox";
+import { Outbox, type AgentState, type Courier } from "../server/outbox";
 import { RunStatus, type FlipLogEntry, type OwnerState } from "../server/run-status";
 import { AsksService } from "../server/service";
 import { AskStore } from "../server/store";
+import { visibleActions } from "../shared/asks";
 
 const WS = "wks_1";
 const OWNER = "agent-1";
@@ -49,18 +50,72 @@ describe("status follows the owner", () => {
     expect(flips).toMatchObject([{ cause: "turn_started", askId: mine.id, ownerAgentId: OWNER, workspaceId: WS, from: "open", to: "in_progress" }]);
   });
 
-  it("turn end reverts only automatic in_progress; a human send stays", async () => {
-    const auto = await raise(OWNER, "auto");
-    const sent = await store.create({ workspaceId: WS, ownerAgentId: OWNER, kind: "pr", title: "sent", links: [], actions: [{ label: "Merge", kind: "send", prompt: "Merge it" }] });
-    await runStatus.turnStarted(OWNER);
-    await service.act({ workspaceId: WS, id: sent.id, verb: "action", actionId: "a1" });
-    expect(statusOf(sent.id)).toMatchObject({ status: "in_progress", autoStatus: false });
-    flips.length = 0;
+  const withSend = (title = "sent") =>
+    store.create({ workspaceId: WS, ownerAgentId: OWNER, kind: "pr", title, links: [], actions: [{ label: "Merge", kind: "send", prompt: "Merge it" }] });
 
+  it("Given a send while the owner is idle, When its turn starts and ends, Then the ask is open again with the send cleared", async () => {
+    // Given
+    const auto = await raise(OWNER, "auto");
+    const sent = await withSend();
+    const { delivery } = await service.act({ workspaceId: WS, id: sent.id, verb: "action", actionId: "a1" });
+    expect(delivery).toBe("sent");
+    expect(statusOf(sent.id)).toMatchObject({ status: "in_progress", autoStatus: true, sentAt: expect.any(String) });
+    expect(visibleActions(statusOf(sent.id))).toEqual([]);
+    // When
+    await runStatus.turnStarted(OWNER);
+    flips.length = 0;
     await runStatus.turnEnded(OWNER);
+    // Then
     expect(statusOf(auto.id)).toMatchObject({ status: "open", autoStatus: false });
-    expect(statusOf(sent.id).status).toBe("in_progress");
-    expect(flips).toMatchObject([{ cause: "turn_ended", askId: auto.id, from: "in_progress", to: "open" }]);
+    expect(statusOf(sent.id)).toMatchObject({ status: "open", autoStatus: false });
+    expect(statusOf(sent.id).sentAt).toBeUndefined();
+    expect(visibleActions(statusOf(sent.id)).map((action) => action.label)).toEqual(["Merge"]);
+    expect(flips).toMatchObject([
+      { cause: "turn_ended", askId: auto.id, from: "in_progress", to: "open" },
+      { cause: "turn_ended", askId: sent.id, from: "in_progress", to: "open" },
+    ]);
+  });
+
+  it("Given a send while the owner is running, When that turn ends, Then it stays in progress until the owner got the message and its next turn ends", async () => {
+    // Given
+    const dir = mkdtempSync(join(tmpdir(), "asks-run-status-"));
+    let ownerState: AgentState = "running";
+    const courier: Courier = { ...idleCourier, async state() { return ownerState; } };
+    const outbox = new Outbox(dir, courier, {});
+    store = new AskStore(dir);
+    runStatus = new RunStatus(store, (entry) => flips.push(entry), (ask) => outbox.pending(ask.ownerAgentId).some((entry) => entry.askId === ask.id));
+    service = new AsksService(store, outbox, async () => WS);
+    const sent = await withSend();
+    await runStatus.turnStarted(OWNER);
+    const { delivery } = await service.act({ workspaceId: WS, id: sent.id, verb: "action", actionId: "a1" });
+    expect(delivery).toBe("queued");
+    // When
+    await runStatus.turnEnded(OWNER);
+    // Then
+    expect(statusOf(sent.id)).toMatchObject({ status: "in_progress", autoStatus: true, sentAt: expect.any(String) });
+    expect(visibleActions(statusOf(sent.id))).toEqual([]);
+    // When
+    ownerState = "idle";
+    await outbox.flush(OWNER);
+    expect(outbox.pending(OWNER)).toEqual([]);
+    await runStatus.turnStarted(OWNER);
+    await runStatus.turnEnded(OWNER);
+    // Then
+    expect(statusOf(sent.id)).toMatchObject({ status: "open", autoStatus: false });
+    expect(statusOf(sent.id).sentAt).toBeUndefined();
+  });
+
+  it("Given a delivered send held in progress, When reconcile sees the owner idle, Then the ask opens", async () => {
+    // Given
+    const sent = await withSend();
+    await service.act({ workspaceId: WS, id: sent.id, verb: "action", actionId: "a1" });
+    flips.length = 0;
+    // When
+    await runStatus.reconcile(async () => "idle");
+    // Then
+    expect(statusOf(sent.id)).toMatchObject({ status: "open", autoStatus: false });
+    expect(statusOf(sent.id).sentAt).toBeUndefined();
+    expect(flips).toMatchObject([{ cause: "reconcile", askId: sent.id, from: "in_progress", to: "open" }]);
   });
 
   it("never touches done or dropped asks", async () => {

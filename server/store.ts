@@ -70,6 +70,8 @@ export class AskStore {
         // New links naming a different (or no) PR make the cached snapshot stale; an explicit `pr` in the patch wins.
         ...(patch.links !== undefined && !Object.hasOwn(patch, "pr") && prUrlOf({ links: patch.links }) !== prUrlOf(current) ? { pr: undefined } : {}),
         actions: patch.actions ? withIds(patch.actions) : current.actions,
+        // A send is over once the ask is open again.
+        ...(patch.status === "open" ? { sentAt: undefined } : {}),
         updatedAt: touch ? this.now().toISOString() : current.updatedAt,
       };
       inLock?.(current, next);
@@ -78,27 +80,45 @@ export class AskStore {
     });
   }
 
-  /** Compare and flip inside the workspace lock; stale owner-state reads must not undo human actions. */
+  /**
+   * Compare and flip inside the workspace lock; stale owner-state reads must not undo human actions, so a snapshot taken
+   * before a send (different `sentAt`) flips nothing. Opening clears `sentAt`.
+   */
   flipStatus(expected: Ask, status: Ask["status"], autoStatus: boolean): Promise<boolean> {
     return this.mutate(expected.workspaceId, (file) => {
       const current = file.asks.find((ask) => ask.id === expected.id);
-      if (!current || current.status !== expected.status || current.autoStatus !== expected.autoStatus || current.ownerAgentId !== expected.ownerAgentId) return false;
+      if (
+        !current ||
+        current.status !== expected.status ||
+        current.autoStatus !== expected.autoStatus ||
+        current.sentAt !== expected.sentAt ||
+        current.ownerAgentId !== expected.ownerAgentId
+      ) return false;
       current.status = status;
       current.autoStatus = autoStatus;
+      if (status === "open") delete current.sentAt;
       return true;
     });
   }
 
-  /** Check the ask is still sendable and mark it sent inside the workspace lock; of two concurrent sends, one is refused. */
+  /**
+   * Check the ask is still sendable and mark it sent inside the workspace lock; of two concurrent sends, one is refused.
+   * Refused while a send is out (`sentAt`) or the owner holds it in_progress by choice. The hold is automatic: once the
+   * owner has the message and its turn ends, the ask opens again.
+   */
   claimSend(workspaceId: string, id: string): Promise<Ask> {
     return this.mutate(workspaceId, (file) => {
       const current = file.asks.find((ask) => ask.id === id);
       if (!current) throw new Error(`No ask ${id} in this workspace`);
       if (!OPEN_STATUSES.includes(current.status)) throw new Error(`${id} is already ${current.status}; nothing was changed or sent`);
-      if (current.status === "in_progress" && !current.autoStatus) throw new Error(`${id} send action was already sent; nothing was changed or sent`);
+      if (current.sentAt || (current.status === "in_progress" && !current.autoStatus)) {
+        throw new Error(`${id} send action was already sent; nothing was changed or sent`);
+      }
+      const at = this.now().toISOString();
       current.status = "in_progress";
-      current.autoStatus = false;
-      current.updatedAt = this.now().toISOString();
+      current.autoStatus = true;
+      current.sentAt = at;
+      current.updatedAt = at;
       return current;
     });
   }
@@ -139,7 +159,7 @@ export class AskStore {
       if (!OPEN_STATUSES.includes(current.status)) throw new Error(`${from.id} is already ${current.status}; nothing was changed`);
       const at = this.now().toISOString();
       if (from.workspaceId === to.workspaceId) {
-        const next: Ask = { ...current, ownerAgentId: to.ownerAgentId, status: "open", orphaned: undefined, autoStatus: undefined, updatedAt: at };
+        const next: Ask = { ...current, ownerAgentId: to.ownerAgentId, status: "open", orphaned: undefined, autoStatus: undefined, sentAt: undefined, updatedAt: at };
         source.asks[index] = next;
         return { moved: next, from: next };
       }
