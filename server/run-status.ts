@@ -22,7 +22,7 @@ export class RunStatus {
   constructor(
     private readonly store: AskStore,
     private readonly log: (entry: FlipLogEntry) => void,
-    /** True while a human send for this ask still waits in the outbox, so the owner has not received it. */
+    /** True while a human send for this ask has not reached the owner (pending or held in the outbox). */
     private readonly awaitingDelivery: (ask: Ask) => boolean = () => false,
   ) {}
 

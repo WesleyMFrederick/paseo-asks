@@ -83,7 +83,7 @@ describe("status follows the owner", () => {
     const courier: Courier = { ...idleCourier, async state() { return ownerState; } };
     const outbox = new Outbox(dir, courier, {});
     store = new AskStore(dir);
-    runStatus = new RunStatus(store, (entry) => flips.push(entry), (ask) => outbox.pending(ask.ownerAgentId).some((entry) => entry.askId === ask.id));
+    runStatus = new RunStatus(store, (entry) => flips.push(entry), (ask) => outbox.awaitingDelivery(ask.ownerAgentId, ask.id));
     service = new AsksService(store, outbox, async () => WS);
     const sent = await withSend();
     await runStatus.turnStarted(OWNER);
@@ -116,6 +116,25 @@ describe("status follows the owner", () => {
     expect(statusOf(sent.id)).toMatchObject({ status: "open", autoStatus: false });
     expect(statusOf(sent.id).sentAt).toBeUndefined();
     expect(flips).toMatchObject([{ cause: "reconcile", askId: sent.id, from: "in_progress", to: "open" }]);
+  });
+
+  it("Given a send held because the owner is gone, When reconcile runs, Then the ask stays in progress and a second send is refused", async () => {
+    // Given
+    const dir = mkdtempSync(join(tmpdir(), "asks-run-status-"));
+    const goneCourier: Courier = { ...idleCourier, async state() { return "gone"; } };
+    const outbox = new Outbox(dir, goneCourier, {});
+    store = new AskStore(dir);
+    runStatus = new RunStatus(store, (entry) => flips.push(entry), (ask) => outbox.awaitingDelivery(ask.ownerAgentId, ask.id));
+    service = new AsksService(store, outbox, async () => WS);
+    const sent = await withSend();
+    const { delivery } = await service.act({ workspaceId: WS, id: sent.id, verb: "action", actionId: "a1" });
+    expect(delivery).toBe("held");
+    // When
+    await runStatus.reconcile(async () => "gone");
+    // Then
+    expect(statusOf(sent.id)).toMatchObject({ status: "in_progress", autoStatus: true, sentAt: expect.any(String) });
+    await expect(service.act({ workspaceId: WS, id: sent.id, verb: "action", actionId: "a1" })).rejects.toThrow(/already sent/);
+    expect(outbox.held(OWNER)).toHaveLength(1);
   });
 
   it("never touches done or dropped asks", async () => {
