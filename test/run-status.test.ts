@@ -105,6 +105,35 @@ describe("status follows the owner", () => {
     expect(statusOf(sent.id).sentAt).toBeUndefined();
   });
 
+  it("Given a queued send that a flush delivers before the earlier turn's end is reported, When that late turn end arrives, Then the ask stays in progress until the handling turn ends", async () => {
+    // Given
+    const dir = mkdtempSync(join(tmpdir(), "asks-run-status-"));
+    let ownerState: AgentState = "running";
+    const courier: Courier = { ...idleCourier, async state() { return ownerState; } };
+    const outbox = new Outbox(dir, courier, {});
+    store = new AskStore(dir);
+    runStatus = new RunStatus(store, (entry) => flips.push(entry), (ask) => outbox.awaitingDelivery(ask.ownerAgentId, ask.id));
+    service = new AsksService(store, outbox, async () => WS);
+    const sent = await withSend();
+    await runStatus.turnStarted(OWNER);
+    expect((await service.act({ workspaceId: WS, id: sent.id, verb: "action", actionId: "a1" })).delivery).toBe("queued");
+    ownerState = "idle";
+    await outbox.flush(OWNER);
+    expect(outbox.pending(OWNER)).toEqual([]);
+    // When
+    await runStatus.turnEnded(OWNER);
+    // Then
+    expect(statusOf(sent.id)).toMatchObject({ status: "in_progress", autoStatus: true, sentAt: expect.any(String) });
+    expect(visibleActions(statusOf(sent.id))).toEqual([]);
+    await expect(service.act({ workspaceId: WS, id: sent.id, verb: "action", actionId: "a1" })).rejects.toThrow(/already sent/);
+    // When
+    await runStatus.turnStarted(OWNER);
+    await runStatus.turnEnded(OWNER);
+    // Then
+    expect(statusOf(sent.id)).toMatchObject({ status: "open", autoStatus: false });
+    expect(statusOf(sent.id).sentAt).toBeUndefined();
+  });
+
   it("Given a delivered send held in progress, When reconcile sees the owner idle, Then the ask opens", async () => {
     // Given
     const sent = await withSend();
