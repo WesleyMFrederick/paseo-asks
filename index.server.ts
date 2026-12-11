@@ -72,7 +72,7 @@ export default function contribute(server: PluginServerContext) {
   // Every automatic open/in_progress flip, one JSON line each.
   const flipLog = join(dir, "status-flip-log.jsonl");
   const logFlip = (entry: FlipLogEntry) => appendFileSync(flipLog, `${JSON.stringify(entry)}\n`);
-  const runStatus = new RunStatus(store, logFlip);
+  const runStatus = new RunStatus(store, logFlip, (ask) => outbox.awaitingDelivery(ask.ownerAgentId, ask.id));
   // Admin moves and closes: "closed" (session ended) is told apart from "gone" (unknown or archived).
   const ownerState = async (agentId: string): Promise<OwnerState> => {
     const handle = requirePaseo().agents.ref(agentId);

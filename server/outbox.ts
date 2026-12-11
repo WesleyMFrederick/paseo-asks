@@ -91,6 +91,11 @@ export class Outbox {
     return this.entries.filter((entry) => entry.state === "held" && (!agentId || entry.agentId === agentId));
   }
 
+  /** True while a message for this ask has not reached its owner: pending, or held because the owner could not be reached. */
+  awaitingDelivery(agentId: string, askId: string): boolean {
+    return this.entries.some((entry) => entry.agentId === agentId && entry.askId === askId && (entry.state === "pending" || entry.state === "held"));
+  }
+
   /** One kept message, with its error if any; undefined once it has aged out of the kept history. */
   get(id: string): Delivery | undefined {
     return this.entries.find((entry) => entry.id === id);

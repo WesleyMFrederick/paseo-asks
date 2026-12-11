@@ -62,8 +62,13 @@ export const AskSchema = z.object({
   undelivered: z
     .object({ at: z.string(), reason: z.string(), messages: z.array(z.object({ id: z.string(), text: z.string() })) })
     .optional(),
-  /** The plugin set in_progress because the owner is running, so it may set it back to open; a human send or the owner's explicit in_progress clears it. */
+  /**
+   * The plugin set in_progress because the owner is running or a human send is with it, so it may set it back to open;
+   * the owner's explicit in_progress clears it.
+   */
   autoStatus: z.boolean().optional(),
+  /** A human send action went to the owner; set until the ask is open again. Hides send actions and refuses a second send. */
+  sentAt: z.string().optional(),
   /** Tell the owner when the linked PR changes (merged, closed, checks, review). */
   subscribe: z.boolean().optional(),
   /** Live state of the first GitHub PR in links, refreshed by the plugin. */
@@ -85,8 +90,10 @@ export function stillListed(ask: Pick<Ask, "status" | "undelivered">): boolean {
 }
 
 /** Actions available in an expanded ask card. */
-export function visibleActions(ask: Pick<Ask, "status" | "autoStatus" | "actions">): Action[] {
-  return ask.actions.filter((action) => ask.status === "open" || (ask.status === "in_progress" && ask.autoStatus === true) || action.kind !== "send");
+export function visibleActions(ask: Pick<Ask, "status" | "autoStatus" | "sentAt" | "actions">): Action[] {
+  return ask.actions.filter(
+    (action) => action.kind !== "send" || (!ask.sentAt && (ask.status === "open" || (ask.status === "in_progress" && ask.autoStatus === true))),
+  );
 }
 
 /** The asks an agent's composer pill counts and its popover lists: the ones it owns plus the ones relayed to it. */
