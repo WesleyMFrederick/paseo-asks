@@ -52,7 +52,7 @@ export function AsksView({ theme, compact, workspaceId, openAgent }: ViewProps) 
       {groups.map(([groupId, items]) => (
         <View key={groupId} style={styles.group}>
           {!workspaceId && <Text style={styles.workspace}>{asks.data.workspaceNames?.[groupId] ?? groupId}</Text>}
-          <AskSections asks={items} styles={styles} theme={theme} openAgent={openAgent} />
+          <AskSections asks={items} styles={styles} theme={theme} compact={compact} openAgent={openAgent} />
         </View>
       ))}
     </ScrollView>
@@ -71,13 +71,14 @@ function AskSections(props: {
   asks: readonly Ask[];
   styles: Styles;
   theme: PluginTheme;
+  compact: boolean;
   openAgent?: (agentId: string) => void;
   /** Row keys (`workspaceId/id`) open at first. Followed as data arrives until the user toggles a row. */
   initialExpanded?: readonly string[];
   /** A workspace name to show above a row, for asks that live elsewhere. */
   placeOf?: (ask: Ask) => string | undefined;
 }) {
-  const { asks, styles, theme, openAgent, initialExpanded = [], placeOf } = props;
+  const { asks, styles, theme, compact, openAgent, initialExpanded = [], placeOf } = props;
   const [toggled, setToggled] = useState<ReadonlySet<string> | null>(null);
   const expanded = toggled ?? new Set(initialExpanded);
   return (
@@ -96,6 +97,7 @@ function AskSections(props: {
                   ask={ask}
                   styles={styles}
                   theme={theme}
+                  compact={compact}
                   place={placeOf?.(ask)}
                   expanded={expanded.has(key)}
                   onToggle={() => {
@@ -160,6 +162,7 @@ export function AgentAsks(props: {
         asks={listed}
         styles={styles}
         theme={theme}
+        compact={compact}
         openAgent={openAgent}
         initialExpanded={expanded}
         placeOf={(ask) => (ask.workspaceId === workspaceId ? undefined : (names?.[ask.workspaceId] ?? ask.workspaceId))}
@@ -181,6 +184,7 @@ function AskRow(props: {
   ask: Ask;
   styles: Styles;
   theme: PluginTheme;
+  compact: boolean;
   expanded: boolean;
   /** Workspace name shown above the row; absent for asks in the current workspace. */
   place?: string;
@@ -215,11 +219,13 @@ function AskDetail({
   ask,
   styles,
   theme,
+  compact,
   openAgent,
 }: {
   ask: Ask;
   styles: Styles;
   theme: PluginTheme;
+  compact: boolean;
   openAgent?: (agentId: string) => void;
 }) {
   const act = useRpc(actOnAsk);
@@ -261,9 +267,25 @@ function AskDetail({
   // A closed ask is listed only while its answer is undelivered; nothing more can be done on it here.
   const open = OPEN_STATUSES.includes(ask.status);
   const actions = open ? visibleActions(ask) : [];
+  const answers = actions.length > 0 && (
+    <View style={styles.buttons}>
+      {actions.map((action) => (
+        <Button
+          key={action.id}
+          styles={styles}
+          primary={action.recommended}
+          disabled={mutation.isPending}
+          label={`${action.label}${action.recommended ? " ★" : ""}${action.kind === "open" ? " ↗" : ""}`}
+          onPress={() => press(action)}
+        />
+      ))}
+    </View>
+  );
 
   return (
     <View style={styles.detail}>
+      {/* On a phone the sheet shows only the top of a long card, which hid the answers below it (W1651): answers lead there. */}
+      {compact && answers}
       {ask.body ? <Markdown source={ask.body} theme={theme} /> : null}
       {ask.links.map((link) => (
         <Pressable key={link.url} accessibilityRole="link" onPress={() => openLink(link.url)}>
@@ -282,20 +304,7 @@ function AskDetail({
           ))}
         </View>
       )}
-      {actions.length > 0 && (
-        <View style={styles.buttons}>
-          {actions.map((action) => (
-            <Button
-              key={action.id}
-              styles={styles}
-              primary={action.recommended}
-              disabled={mutation.isPending}
-              label={`${action.label}${action.recommended ? " ★" : ""}${action.kind === "open" ? " ↗" : ""}`}
-              onPress={() => press(action)}
-            />
-          ))}
-        </View>
-      )}
+      {!compact && answers}
       {open && (
         <TextInput
           value={note}

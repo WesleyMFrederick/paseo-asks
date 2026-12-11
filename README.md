@@ -10,7 +10,7 @@ Asks is a [Paseo](https://paseo.sh) plugin. It lifts what your agents need from 
 
 ## What you can do with an ask
 
-- **Pick an option.** A decision's options are buttons, and the agent's recommendation is starred. The agent gets `[asks] A3 resolved: b: squash-only`.
+- **Pick an option.** A decision's options are buttons, and the agent's recommendation is starred. The agent gets `[asks] A3 resolved: b: squash-only`. On a phone the buttons sit above the card's text, so a long card never pushes them below the screen.
 - **Hand work back.** A PR or follow-up offers actions such as "Merge (squash)". Pressing one sends the agent that exact instruction and shows the ask as *in progress* until the agent has received it and finished the turn that handles it (or closes the ask).
 - **Reply, mark done, or drop.** A note can go along with any of these.
 - **Discuss.** Opens a side chat about this one ask. It's a child of the main agent, starts read-only (plan mode), and already knows the ask and the main agent's latest reply. Talk it through there. When you settle it, the side chat closes the ask, and the main agent gets the outcome as one message: `[asks] A3 resolved in a side chat: … Summary: …`. Only the main agent ever changes the checkout.
