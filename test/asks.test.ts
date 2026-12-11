@@ -8,7 +8,7 @@ import { AskStore } from "../server/store";
 import { undeliveredHooks } from "../server/undelivered";
 import { governorVerified } from "../server/wake";
 import { RunStatus, type OwnerState } from "../server/run-status";
-import { firstExpanded, goToTargets, latestRelays, OPEN_STATUSES, pillLabel, stillListed, visibleActions, type Ask } from "../shared/asks";
+import { firstExpanded, goToTargets, latestRelays, listAnswer, OPEN_STATUSES, pillLabel, stillListed, visibleActions, type Ask } from "../shared/asks";
 
 class FakeCourier implements Courier {
   states = new Map<string, AgentState>();
@@ -1048,7 +1048,7 @@ describe("Go to pill targets", () => {
       ask("agent-2", "open", { ...newest, index: 0 }),
     ];
     // When
-    const targets = goToTargets(asks, AGENT);
+    const targets = goToTargets(asks, AGENT, latestRelays(asks)[AGENT]);
     // Then
     expect(targets).toEqual(["agent-2", "agent-3"]);
   });
@@ -1061,7 +1061,7 @@ describe("Go to pill targets", () => {
       ask("agent-4", "open", { ...newest, agentId: "other-reader" }),
     ];
     // When
-    const targets = goToTargets(asks, AGENT);
+    const targets = goToTargets(asks, AGENT, latestRelays(asks)[AGENT]);
     // Then
     expect(targets).toEqual(["agent-3"]);
   });
@@ -1075,17 +1075,22 @@ describe("Go to pill targets", () => {
       ask(AGENT, "open", { ...newest, index: 3 }),
     ];
     // When
-    const targets = goToTargets(asks, AGENT);
+    const targets = goToTargets(asks, AGENT, latestRelays(asks)[AGENT]);
     // Then
     expect(targets).toEqual(["agent-3"]);
   });
 
-  it("Given a closed newest relay, When choosing Go to targets, Then an older open ask does not supply a target", () => {
+  it("Given a closed newest relay the open list leaves out, When choosing Go to targets from the list answer, Then an older open ask does not supply a target", () => {
     // Given
-    const asks = [ask("agent-2", "open", older), ask("agent-3", "done", newest)];
+    const stored = (id: string, ownerAgentId: string, status: Ask["status"], stamp: typeof newest): Ask => ({
+      id, workspaceId: "w1", ownerAgentId, kind: "question", title: id, status, actions: [], links: [],
+      relayedTo: [stamp], createdAt: stamp.at, updatedAt: stamp.at,
+    });
+    const answer = listAnswer([stored("A1", "agent-2", "open", older), stored("A2", "agent-3", "done", newest)]);
     // When
-    const targets = goToTargets(asks, AGENT);
+    const targets = goToTargets(answer.asks, AGENT, answer.latestRelays[AGENT]);
     // Then
+    expect(answer.asks.map((ask) => ask.id)).toEqual(["A1"]);
     expect(targets).toEqual([]);
   });
 
@@ -1097,7 +1102,7 @@ describe("Go to pill targets", () => {
       ask("agent-4", "open", { agentId: AGENT, at: newest.at }),
     ];
     // When
-    const targets = goToTargets(asks, AGENT);
+    const targets = goToTargets(asks, AGENT, latestRelays(asks)[AGENT]);
     // Then
     expect(targets).toEqual(["agent-3", "agent-4"]);
   });

@@ -137,11 +137,11 @@ function contributePills(client: PluginClientContext): () => void {
   };
 
   const refreshCounts = async () => {
-    // Closed asks still determine which relay is newest.
-    const { asks } = await client.rpc(listAsks, { includeClosed: true });
+    // Open asks only: the server's latestRelays already counts closed asks, so idle polls never carry closed history.
+    const { asks, latestRelays } = await client.rpc(listAsks, {});
     for (const [agentId, pill] of pills) pill.update({ label: pillLabel(asks, agentId) });
     for (const [agentId, pill] of goToPills) {
-      const targets = goToTargets(asks, agentId);
+      const targets = goToTargets(asks, agentId, latestRelays?.[agentId]);
       const [target] = targets;
       if (target === undefined) {
         pill.update({ visible: false });

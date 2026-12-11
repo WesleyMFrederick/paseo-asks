@@ -2,7 +2,7 @@ import { appendFileSync } from "node:fs";
 import { join } from "node:path";
 import type { PaseoApi } from "@getpaseo/client";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { actOnAsk, CloseInputSchema, discussAsk, latestRelays, listAsks, OPEN_STATUSES, ReassignInputSchema, refreshAsks, RelayInputSchema, stillListed } from "./shared/asks";
+import { actOnAsk, CloseInputSchema, discussAsk, listAnswer, listAsks, OPEN_STATUSES, ReassignInputSchema, refreshAsks, RelayInputSchema } from "./shared/asks";
 import { AgentDirectory } from "./server/agents";
 import { installBridge } from "./server/bridge";
 import { discuss } from "./server/discuss";
@@ -131,14 +131,11 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(listAsks, async ({ workspaceId, includeClosed }, { paseo: api }) => {
     capture(api);
-    const all = store.list(workspaceId);
-    const latest = latestRelays(all);
-    const asks = all.filter((ask) => includeClosed || stillListed(ask));
-    asks.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-    if (workspaceId) return { asks, latestRelays: latest };
+    const answer = listAnswer(store.list(workspaceId), includeClosed);
+    if (workspaceId) return answer;
     // The global screen has no workspace context, so client state hooks can't resolve names there.
     const { entries } = await api.workspaces.list({ page: { limit: 200 } }).catch(() => ({ entries: [] }));
-    return { asks, latestRelays: latest, workspaceNames: Object.fromEntries(entries.map((w) => [w.id, w.name])) };
+    return { ...answer, workspaceNames: Object.fromEntries(entries.map((w) => [w.id, w.name])) };
   });
   server.handle(actOnAsk, (input, { paseo: api }) => {
     capture(api);

@@ -119,11 +119,21 @@ export function latestRelays(asks: readonly Pick<Ask, "relayedTo">[]): Record<st
 }
 
 /**
+ * The `asks.list` answer for stored asks: listed asks newest first, plus each reader's latest relay over every ask.
+ * Contract: `latestRelays` counts closed asks even when they are not listed, so clients never need closed history.
+ */
+export function listAnswer(all: readonly Ask[], includeClosed = false): { asks: Ask[]; latestRelays: Record<string, RelayStamp> } {
+  const asks = all.filter((ask) => includeClosed || stillListed(ask));
+  asks.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  return { asks, latestRelays: latestRelays(all) };
+}
+
+/**
  * Contract: Return distinct owners of open or in-progress asks in the reader's latest relay, in pointer order, excluding the reader.
+ * `latest` is the reader's entry in the server's `latestRelays`, which counts closed asks the open list leaves out.
  * Legacy entries without a batch are grouped by relay time.
  */
-export function goToTargets(asks: readonly Pick<Ask, "ownerAgentId" | "status" | "relayedTo">[], readerAgentId: string): string[] {
-  const latest = latestRelays(asks)[readerAgentId];
+export function goToTargets(asks: readonly Pick<Ask, "ownerAgentId" | "status" | "relayedTo">[], readerAgentId: string, latest: RelayStamp | undefined): string[] {
   if (!latest) return [];
 
   const ordered: { ownerAgentId: string; index: number }[] = [];
