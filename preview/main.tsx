@@ -1,7 +1,7 @@
 import React from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createRoot } from "react-dom/client";
-import { Text, View } from "react-native";
+import { ScrollView, Text, View } from "react-native";
 import { AgentAsks, AsksView } from "../client/AsksView";
 import { pillLabel } from "../shared/asks";
 import { asks } from "./fixtures";
@@ -73,6 +73,17 @@ createRoot(document.getElementById("root")!).render(
     {/* A chief-of-staff chat that owns no asks: its pill lists asks relayed from other workspaces, newest relay open first. */}
     <Frame id="cos-phone-pill" title={`CoS pill "${pillLabel(asks, "cos")}" (phone sheet)`} width={390} height={640}>
       <AgentAsks theme={theme} compact workspaceId="cos-ws" agentId="cos" />
+    </Frame>
+    {/* A decision card at the 200-word limit relayed to a phone reader: its answers must show without scrolling (W1651). */}
+    <Frame id="phone-long-card" title="Asks (phone sheet, long decision card)" width={390} height={844}>
+      <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 8 }}>
+        <AgentAsks theme={theme} compact workspaceId="phone-reader-ws" agentId="phone-reader" />
+      </ScrollView>
+    </Frame>
+    <Frame id="desktop-long-card" title="Asks (desktop popover, long decision card)" width={420} height={844}>
+      <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 8 }}>
+        <AgentAsks theme={theme} compact={false} workspaceId="phone-reader-ws" agentId="phone-reader" />
+      </ScrollView>
     </Frame>
   </QueryClientProvider>,
 );
