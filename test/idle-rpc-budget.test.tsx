@@ -82,6 +82,7 @@ function fakeStore(closed: number): Ask[] {
 
 type Pill = Parameters<PluginClientContext["addComposerPill"]>[0];
 type PillUpdate = Partial<Pill["button"]>;
+type Screen = Parameters<PluginClientContext["addScreen"]>[0];
 type Observer = { snapshot(input: { entries: { agent: { id: string; title: string; workspaceId: string } }[] }): void };
 type Response = { rpc: string; bytes: number };
 
@@ -114,11 +115,14 @@ async function idleMinute(closed: number) {
     return response;
   });
   const updates = new Map<string, PillUpdate>();
+  const screens = new Map<string, Screen["Component"]>();
+  const openScreen = vi.fn<PluginClientContext["openScreen"]>();
   let sidebar!: ComponentType<Record<string, unknown>>;
   let panel!: ComponentType<Record<string, unknown>>;
   let observer!: Observer;
   const client = {
-    addScreen: vi.fn(), addCommandCenterItem: vi.fn(), openScreen: vi.fn(), openPanel: vi.fn(),
+    addScreen: ({ id, Component }: Screen) => { screens.set(id, Component); },
+    addCommandCenterItem: vi.fn(), openScreen, openPanel: vi.fn(),
     addSidebarHeaderItem: (item: { Component: typeof sidebar }) => { sidebar = item.Component; },
     addWorkspacePanel: (item: { Component: typeof panel }) => { panel = item.Component; },
     addComposerPill: (pill: Pill) => {
@@ -154,22 +158,47 @@ async function idleMinute(closed: number) {
     calls: responses.length,
     bytes,
     asksLabel: updates.get(`asks:${READER}`)?.label,
-    goTo: { visible: goTo?.visible, label: goTo?.label, items: goTo?.behavior?.kind === "menu" ? goTo.behavior.items.map((item) => item.kind === "item" && item.title) : [] },
+    goTo,
+    openScreen,
+    screens,
     ownerBGoToVisible: updates.get("goto:owner-b")?.visible,
   };
 }
 
 describe("Idle RPC budget", () => {
-  it.each([10, 1000])("Given 5 open and %i closed asks, When the client sits idle for a minute, Then its RPC calls stay within budget and the pills still show the latest relay", async (closed) => {
+  it.each([10, 1000])("Given 5 open and %i closed asks, When the client sits idle for a minute, Then requests stay within budget and Go to opens the latest relay owners", async (closed) => {
     // Given: the fake store holds `closed` answered asks.
     // When
     const idle = await idleMinute(closed);
     // Then
     expect(idle.calls, `idle calls per minute with ${closed} closed asks`).toBeLessThanOrEqual(IDLE_CALLS_PER_MINUTE_BUDGET);
     expect(idle.asksLabel).toBe("Asks · 2 · 1 in progress");
-    expect(idle.goTo).toEqual({ visible: true, label: "Go to · 2", items: ["Owner A", "Owner B"] });
+    expect(idle.goTo).toMatchObject({ visible: true, label: "Go to · 2" });
+    const menu = idle.goTo?.behavior;
+    if (menu?.kind !== "menu") throw new Error("Go to did not offer a choice of owners");
+    expect(menu.items.map((item) => item.kind === "item" && item.title)).toEqual(["Owner A", "Owner B"]);
     // owner-b's newest relay is a closed ask, so its older open relay must not bring back a Go to pill.
     expect(idle.ownerBGoToVisible).toBe(false);
+
+    const openAgent = vi.fn();
+    for (const item of menu.items) {
+      if (item.kind !== "item" || item.behavior.kind !== "action") throw new Error("Go to entry is not selectable");
+      idle.openScreen.mockClear();
+      await item.behavior.onPress();
+      const request = idle.openScreen.mock.lastCall?.[0];
+      const Screen = request && idle.screens.get(request.screenId);
+      if (!Screen) throw new Error("Selecting Go to did not open a registered screen");
+      await act(async () => {
+        renderer!.update(createElement(Screen, {
+          theme,
+          host: { id: "test", label: "Test" },
+          layout: { compact: false, platform: "web" },
+          params: request?.params ?? {},
+          navigation: { openAgent, openWorkspace: vi.fn() },
+        }));
+      });
+    }
+    expect(openAgent.mock.calls).toEqual([[{ agentId: "owner-a" }], [{ agentId: "owner-b" }]]);
   });
 
   it("Given 1,000 closed asks instead of 10, When the client sits idle for a minute, Then its idle response bytes do not grow with closed history", async () => {
