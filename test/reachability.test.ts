@@ -95,17 +95,49 @@ describe("ownerReach", () => {
   });
 
   it.each([
-    ["a paused row with no cwd", { event: "paused" }, `latest restore row for ${AGENT} (paused) names no worktree`],
-    ["a paused row with a blank cwd", { event: "paused", cwd: " " }, `latest restore row for ${AGENT} (paused) names no worktree`],
-    ["a seeded row whose cwd is not a string", { event: "seeded", cwd: 42 }, `latest restore row for ${AGENT} (seeded) names no worktree`],
-  ])("Given an archived owner whose latest row is %s, When its reach is checked, Then it is unknown", async (_name, fields, reason) => {
+    ["a paused row with no cwd", { event: "paused" }],
+    ["a paused row with a blank cwd", { event: "paused", cwd: " " }],
+    ["a seeded row whose cwd is not a string", { event: "seeded", cwd: 42 }],
+  ])("Given an archived owner whose latest row is %s, When its reach is checked, Then it is unknown", async (_name, fields) => {
     // Given
     rows({ agentId: AGENT, ...fields });
     const reach = ownerReach(seen("archived"), restoreList);
     // When
     const result = await reach(AGENT);
     // Then
-    expect(result).toEqual({ reachable: "unknown", reason });
+    expect(result).toEqual({ reachable: "unknown", reason: `restore list ${restoreList} ends in a line that is not a row` });
+  });
+
+  it("Given an archived owner with no row and a final paused row of another agent with a blank worktree, When the owner's reach is checked, Then it is unknown", async () => {
+    // Given
+    rows({ agentId: "agent-2", event: "paused", cwd: dir }, { agentId: "agent-2", event: "paused", cwd: "" });
+    const reach = ownerReach(seen("archived"), restoreList);
+    // When
+    const result = await reach(AGENT);
+    // Then
+    expect(result).toEqual({ reachable: "unknown", reason: `restore list ${restoreList} ends in a line that is not a row` });
+  });
+
+  it("Given an older resumed row and a later paused row whose agent id is the owner's padded with spaces, When the owner's reach is checked, Then it is unknown", async () => {
+    // Given: the padded row is not the governor's, so it may be neither skipped as another agent's nor read as the owner's
+    rows({ agentId: AGENT, event: "resumed", cwd: dir }, { agentId: ` ${AGENT} `, event: "paused", cwd: dir }, { agentId: "agent-2", event: "paused", cwd: dir });
+    const reach = ownerReach(seen("archived"), restoreList);
+    // When
+    const result = await reach(AGENT);
+    // Then
+    expect(result).toEqual({ reachable: "unknown", reason: `restore list ${restoreList} line 2 names ${AGENT} but is not a row` });
+  });
+
+  it("Given an older resumed row and a later \\u-escaped padded owner id row, When the owner's reach is checked, Then it is unknown", async () => {
+    // Given: the raw text does not contain the id, so only the decoded, trimmed id attributes the bad row to the owner
+    const escaped = ` ${AGENT.replace("a", "\\u0061")}`;
+    rows({ agentId: AGENT, event: "resumed", cwd: dir });
+    appendFileSync(restoreList, `{"agentId":"${escaped}","event":"paused","cwd":"${dir}"}\n${JSON.stringify({ agentId: "agent-2", event: "paused", cwd: dir })}\n`);
+    const reach = ownerReach(seen("archived"), restoreList);
+    // When
+    const result = await reach(AGENT);
+    // Then
+    expect(result).toEqual({ reachable: "unknown", reason: `restore list ${restoreList} line 2 names ${AGENT} but is not a row` });
   });
 
   it.each([
@@ -442,6 +474,24 @@ describe("sweepUnreachable", () => {
     expect(log.filter((entry) => entry.verb === "clear_orphaned")).toEqual([]);
   });
 
+  it("Given a cached reachable owner whose fresh lookup fails, When the sweep would clear the orphaned flag, Then the flag stays and no clear_orphaned line is logged", async () => {
+    // Given: the sweep's first (cached) lookup says reachable; every later, uncached lookup fails
+    await heldDoneAsk();
+    await store.update(WS, "A1", { orphaned: true }, { touch: false });
+    const lookups = { count: 0 };
+    const flaky = async (): Promise<Reach> => {
+      lookups.count += 1;
+      if (lookups.count > 1) throw new Error("No daemon session yet");
+      return { reachable: true };
+    };
+    // When
+    await service.sweepUnreachable(flaky);
+    // Then
+    expect(lookups.count).toBeGreaterThan(1);
+    expect(store.get(WS, "A1")!.orphaned).toBe(true);
+    expect(log.filter((entry) => entry.verb === "clear_orphaned")).toEqual([]);
+  });
+
   it("Given a relisted ask, When its held answer is re-held as on a plugin reload, Then the record carries the hold's messages and reason and the ask stays listed", async () => {
     // Given
     await heldDoneAsk();
@@ -607,6 +657,24 @@ describe("sweepUnreachable", () => {
     // Then
     expect(result).toEqual({ closed: [], abandoned: [], relisted: [] });
     expect(store.get(WS, "A1")?.status).toBe("in_progress");
+  });
+
+  it.each([
+    ["the owner's", (dir: string) => [{ agentId: AGENT, event: "paused", cwd: dir }, { agentId: AGENT, event: "paused", cwd: "" }]],
+    ["another agent's", (dir: string) => [{ agentId: "agent-2", event: "paused", cwd: dir }, { agentId: "agent-2", event: "paused", cwd: " " }]],
+  ])("Given a final paused restore row with a blank worktree (%s), When the sweep runs, Then the owner's open ask stays open", async (_name, lines) => {
+    // Given: the owner is archived long ago; read alone, its own rows say nothing usable
+    await service.callTool(AGENT, "ask_create", question);
+    courier.states.set(AGENT, "archived");
+    presence = async () => presenceOf("archived");
+    writeFileSync(restoreList, lines(dir).map((line) => JSON.stringify(line)).join("\n") + "\n");
+    // When
+    const result = await service.sweepUnreachable(reach());
+    // Then
+    expect((await reach()(AGENT)).reachable).toBe("unknown");
+    expect(result).toEqual({ closed: [], abandoned: [], relisted: [] });
+    expect(store.get(WS, "A1")?.status).toBe("in_progress");
+    expect(log.filter((entry) => entry.verb === "close")).toEqual([]);
   });
 
   it("Given an open ask of an archived owner and a restore list that does not exist, When the sweep runs, Then it stays open", async () => {

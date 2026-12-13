@@ -87,37 +87,48 @@ export function latestRow(restoreList: string, agentId: string): RestoreRow | un
 /** The events the agent governor writes to its restore list (`src/agent-governor/src/restore-list.ts`). */
 export const RESTORE_EVENTS = ["paused", "resumed", "seeded"] as const;
 
-/** A restore row with a non-empty agent id and one of {@link RESTORE_EVENTS}, exactly. */
+/**
+ * A restore row the governor could have written: a trimmed non-empty agent id, one of {@link RESTORE_EVENTS} exactly,
+ * and a trimmed non-empty `cwd` (the governor's schema requires one on every event, and `agent-governor resume` reads it).
+ */
 export interface WellFormedRow {
   agentId: string;
   event: (typeof RESTORE_EVENTS)[number];
-  cwd?: unknown;
+  cwd: string;
 }
 
 /** {@link readLatestRow}: the agent's latest row, no row, or `unknown` when the list cannot be trusted. */
 export type RestoreRead = { kind: "row"; row: WellFormedRow } | { kind: "none" } | { kind: "unknown"; reason: string };
 
-/** The agent id a line decodes to, if it is a JSON object with a non-blank string `agentId` (a blank one names no agent). */
+/** A string the governor's schema accepts as text: non-empty and without surrounding whitespace. */
+const isText = (value: unknown): value is string => typeof value === "string" && value !== "" && value.trim() === value;
+
+/**
+ * The agent id a line decodes to, trimmed, if it is a JSON object with a non-blank string `agentId` (a blank one names
+ * no agent; a padded one names the agent it pads, so its bad row is never read as another agent's).
+ */
 function decodedAgentId(line: string): string | undefined {
   try {
     const row: unknown = JSON.parse(line);
-    return typeof row === "object" && row !== null && !Array.isArray(row) && "agentId" in row && typeof row.agentId === "string" && row.agentId.trim() ? row.agentId : undefined;
+    return typeof row === "object" && row !== null && !Array.isArray(row) && "agentId" in row && typeof row.agentId === "string" && row.agentId.trim() ? row.agentId.trim() : undefined;
   } catch {
     return undefined;
   }
 }
 
 function wellFormed(row: unknown): row is WellFormedRow {
-  if (typeof row !== "object" || row === null || Array.isArray(row) || !("agentId" in row) || !("event" in row)) return false;
-  const { agentId, event } = row;
-  return typeof agentId === "string" && agentId.trim() !== "" && RESTORE_EVENTS.some((known) => known === event);
+  if (typeof row !== "object" || row === null || Array.isArray(row) || !("agentId" in row) || !("event" in row) || !("cwd" in row)) return false;
+  const { agentId, event, cwd } = row;
+  return isText(agentId) && RESTORE_EVENTS.some((known) => known === event) && isText(cwd);
 }
 
 /**
  * The agent's latest restore-list row, read and checked in one file read, for decisions that must not guess.
- * Contract: a missing or unreadable list, a last line that is not a well-formed row (a write in progress, a truncated
- * row, no agent id, an event the governor does not write such as `" "`), any such line naming the agent (by its decoded id or its raw text), or any such line naming no agent at all, is
- * `unknown`; skipping it could select an older row.
+ * Contract: a missing or unreadable list, a last line that is not a well-formed row ({@link WellFormedRow}: a write in
+ * progress, a truncated row, no or a padded agent id, an event the governor does not write such as `" "`, a missing,
+ * blank or non-string `cwd`), any such line naming the agent (by its decoded, trimmed id or its raw text), or any such
+ * line naming no agent at all, is `unknown`; skipping it could select an older row, and a bad last row of another
+ * agent may be a pause the governor has not finished writing.
  */
 export function readLatestRow(restoreList: string, agentId: string): RestoreRead {
   let text: string;

@@ -460,8 +460,9 @@ export class AsksService {
    * leaves the list. Nothing is deleted: the record and the outbox entries stay, so an owner that comes back still gets them. An
    * `unknown` reach changes nothing. Each agent is looked up once per sweep to pick asks to mark; per-ask failures are
    * logged and skipped.
-   * Contract: every target is looked up again (uncached) right before a mark or relist; a mark needs every target
-   * unreachable, a relist one target reachable (`unknown` never counts). Inside the store lock the write happens only
+   * Contract: every target is looked up again (uncached) right before a mark or relist, and the current owner right
+   * before an `orphaned` clear; a mark needs every target unreachable, a relist one target reachable, a clear the
+   * current owner reachable (`unknown` never counts). Inside the store lock the write happens only
    * if the ask is still closed and its record is exactly the one judged; otherwise it is skipped with no log line. One
    * `clear_undelivered` line (`abandoned`) or `relist_undelivered` line (`relisted`), with the record's message count,
    * or `clear_orphaned` line is written after the write is on disk; a failed log line is only reported on stderr, since
@@ -547,6 +548,8 @@ export class AsksService {
     // A listed ask relisted by a former owner (or flagged while listed) keeps its flag until its current owner is reachable.
     for (const ask of this.store.list().filter((ask) => !OPEN_STATUSES.includes(ask.status) && ask.orphaned && ask.undelivered && !ask.undelivered.abandoned)) {
       if ((await reachOf(ask.ownerAgentId)).reachable !== true) continue;
+      // Looked up again, uncached: a relist or a failed newer lookup must not be overruled by this sweep's earlier pick.
+      if ((await lookUp(ask.ownerAgentId)).reachable !== true) continue;
       await rewrite(ask, { orphaned: undefined }, "clear_orphaned", `owner ${ask.ownerAgentId} can be reached again`);
     }
 

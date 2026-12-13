@@ -21,8 +21,8 @@ export type OwnerReachOptions = { graceMs?: number; now?: () => number; isDirect
  * table). An archived owner is reachable only when its latest row is `paused` or `seeded` and that row's `cwd` is still
  * a directory (the resume command refuses anything else). A failed Paseo lookup or a missing, unreadable or torn restore list ({@link readLatestRow}) is `unknown`, never unreachable.
  * Contract: an owner archived less than `graceMs` ago, or with a missing or unparsable archive time, is `unknown`.
- * Contract: a malformed row (no non-empty agent id, or an event the governor does not write; see {@link readLatestRow})
- * or a `paused`/`seeded` row without a non-empty string `cwd` is `unknown`:
+ * Contract: a malformed row (no trimmed non-empty agent id or `cwd`, or an event the governor does not write; see
+ * {@link readLatestRow}), as the owner's latest row or as the list's last line whoever it names, is `unknown`:
  * only a well-formed row naming a path that is not a directory proves the worktree is gone.
  */
 /** Contract: a missing path, or one under a regular file (`ENOTDIR`), is not a directory; any other stat error throws (unknown). */
@@ -69,7 +69,6 @@ export function ownerReach(
     const { event } = row;
     // The waker (governorWaker) resumes only an owner whose latest row is paused or seeded.
     if (event !== "paused" && event !== "seeded") return { reachable: false, reason: `archived; latest restore row is ${event}` };
-    if (typeof row.cwd !== "string" || !row.cwd.trim()) return { reachable: "unknown", reason: `latest restore row for ${agentId} (${event}) names no worktree` };
     if (!isDirectory(row.cwd)) return { reachable: false, reason: `restore row worktree ${row.cwd} is gone or not a directory` };
     return { reachable: true };
   };
