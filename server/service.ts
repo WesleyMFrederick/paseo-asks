@@ -102,10 +102,10 @@ export interface ActLogEntry extends ActInput {
 /** What the daemon says about an agent; "gone" means unknown or archived. */
 export type OwnerState = "running" | "idle" | "closed" | "gone";
 
-/** One line per admin move or close of an ask whose owner is closed, and per sweep mark or relist of held answers; success or refusal. */
+/** One line per admin move or close of an ask whose owner is closed, and per sweep mark, relist or orphan-flag clear of held answers; success or refusal. */
 export interface AdminLogEntry {
   at: string;
-  verb: "reassign" | "close" | "clear_undelivered" | "relist_undelivered";
+  verb: "reassign" | "close" | "clear_undelivered" | "relist_undelivered" | "clear_orphaned";
   workspaceId: string;
   id: string;
   by: string;
@@ -453,16 +453,19 @@ export class AsksService {
    * Clears asks whose owner can never hear an answer. First each open ask with an unreachable owner is closed through
    * `close()` (which re-checks the owner, looks its reach up again right before the write, and logs), with the reason
    * as its outcome. Then each closed ask already marked `abandoned` whose held answers have a target that is reachable
-   * again (an owner resumed by hand) loses the mark, so it is listed again with its held answers. Then each closed ask
-   * whose held answers all target unreachable owners has its `undelivered` record marked `abandoned`, so it leaves the
-   * list. Nothing is deleted: the record and the outbox entries stay, so an owner that comes back still gets them. An
+   * again (an owner resumed by hand) loses the mark, so it is listed again with its held answers. Then each listed
+   * closed ask still flagged `orphaned` (its owner could not be woken) whose current owner is reachable again loses the
+   * flag, its held answers untouched: a handed-off ask relisted by its former owner keeps the flag until then. Then each
+   * closed ask whose held answers all target unreachable owners has its `undelivered` record marked `abandoned`, so it
+   * leaves the list. Nothing is deleted: the record and the outbox entries stay, so an owner that comes back still gets them. An
    * `unknown` reach changes nothing. Each agent is looked up once per sweep to pick asks to mark; per-ask failures are
    * logged and skipped.
    * Contract: every target is looked up again (uncached) right before a mark or relist; a mark needs every target
    * unreachable, a relist one target reachable (`unknown` never counts). Inside the store lock the write happens only
    * if the ask is still closed and its record is exactly the one judged; otherwise it is skipped with no log line. One
    * `clear_undelivered` line (`abandoned`) or `relist_undelivered` line (`relisted`), with the record's message count,
-   * is written after the write is on disk; a failed log line is only reported on stderr, since nothing was destroyed.
+   * or `clear_orphaned` line is written after the write is on disk; a failed log line is only reported on stderr, since
+   * nothing was destroyed.
    * Returns the `workspaceId/id` of every ask closed, marked abandoned or relisted.
    */
   async sweepUnreachable(
@@ -496,7 +499,7 @@ export class AsksService {
     // An answer goes to the agent its outbox entry names (an ask can hold one to an owner it moved from).
     const targetsOf = (ask: Ask): string[] => [...new Set(ask.undelivered!.messages.map((message) => this.outbox.get(message.id)?.agentId ?? ask.ownerAgentId))];
     /** Writes the judged ask's new record if it is unchanged under the lock, then logs; true when written. */
-    const rewrite = async (ask: Ask, patch: Pick<Ask, "undelivered" | "orphaned">, verb: "clear_undelivered" | "relist_undelivered", reason: string): Promise<boolean> => {
+    const rewrite = async (ask: Ask, patch: Pick<Ask, "undelivered" | "orphaned">, verb: "clear_undelivered" | "relist_undelivered" | "clear_orphaned", reason: string): Promise<boolean> => {
       const record = ask.undelivered!;
       const base = { verb, workspaceId: ask.workspaceId, id: ask.id, by, ownerAgentId: ask.ownerAgentId, before: ask.status };
       const judged = JSON.stringify(record);
@@ -509,7 +512,7 @@ export class AsksService {
       };
       try {
         const written = await this.store.update(ask.workspaceId, ask.id, patch, { touch: false, inLock: unchanged });
-        const count = verb === "clear_undelivered" ? { abandoned: record.messages.length } : { relisted: record.messages.length };
+        const count = verb === "clear_undelivered" ? { abandoned: record.messages.length } : verb === "relist_undelivered" ? { relisted: record.messages.length } : {};
         try {
           this.log({ at: new Date().toISOString(), ...base, reason, after: written.status, ...count });
         } catch (logError) {
@@ -539,6 +542,12 @@ export class AsksService {
       // The card's "owner cannot be woken" flag is cleared only when it is the ask's current owner that came back.
       const orphan = back.includes(ask.ownerAgentId) ? { orphaned: undefined } : {};
       if (await rewrite(ask, { undelivered: kept, ...orphan }, "relist_undelivered", reason)) relisted.push(`${ask.workspaceId}/${ask.id}`);
+    }
+
+    // A listed ask relisted by a former owner (or flagged while listed) keeps its flag until its current owner is reachable.
+    for (const ask of this.store.list().filter((ask) => !OPEN_STATUSES.includes(ask.status) && ask.orphaned && ask.undelivered && !ask.undelivered.abandoned)) {
+      if ((await reachOf(ask.ownerAgentId)).reachable !== true) continue;
+      await rewrite(ask, { orphaned: undefined }, "clear_orphaned", `owner ${ask.ownerAgentId} can be reached again`);
     }
 
     const abandoned: string[] = [];

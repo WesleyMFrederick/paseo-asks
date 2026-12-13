@@ -400,6 +400,48 @@ describe("sweepUnreachable", () => {
     expect(ask.undelivered?.reason).toBe(heldReason);
   });
 
+  it("Given a handed-off ask whose former owner returned first and relisted it, When the current owner is later reachable and the sweep runs, Then the orphaned flag is cleared and the held answers are unchanged", async () => {
+    // Given: the answer is held for AGENT, the ask now belongs to NEXT, and both are archived with no restore row
+    const NEXT = "agent-2";
+    const presences = new Map<string, PaseoPresence>([[AGENT, presenceOf("archived")], [NEXT, presenceOf("archived")]]);
+    const byAgent = () => ownerReach(async (agentId) => presences.get(agentId)!, restoreList);
+    await heldDoneAsk();
+    await store.update(WS, "A1", { ownerAgentId: NEXT, orphaned: true }, { touch: false });
+    await service.sweepUnreachable(byAgent());
+    presences.set(AGENT, presenceOf("live"));
+    expect((await service.sweepUnreachable(byAgent())).relisted).toEqual([`${WS}/A1`]);
+    const held = store.get(WS, "A1")!.undelivered;
+    expect(store.get(WS, "A1")!.orphaned).toBe(true);
+    presences.set(NEXT, presenceOf("live"));
+    // When
+    const result = await service.sweepUnreachable(byAgent());
+    // Then
+    expect(result).toEqual({ closed: [], abandoned: [], relisted: [] });
+    const ask = store.get(WS, "A1")!;
+    expect(ask.orphaned).toBeUndefined();
+    expect(ask.undelivered).toEqual(held);
+    expect(stillListed(ask)).toBe(true);
+    expect(log.filter((entry) => entry.verb === "clear_orphaned")).toEqual([
+      expect.objectContaining({ workspaceId: WS, id: "A1", by: "asks-reachability-sweep", ownerAgentId: NEXT, reason: `owner ${NEXT} can be reached again`, after: "done" }),
+    ]);
+  });
+
+  it("Given a listed orphaned ask whose owner's reach is unknown, When the sweep runs, Then the flag stays", async () => {
+    // Given
+    await heldDoneAsk();
+    await store.update(WS, "A1", { orphaned: true }, { touch: false });
+    presence = async () => {
+      throw new Error("No daemon session yet");
+    };
+    // When
+    await service.sweepUnreachable(reach());
+    // Then
+    const ask = store.get(WS, "A1")!;
+    expect(ask.orphaned).toBe(true);
+    expect(stillListed(ask)).toBe(true);
+    expect(log.filter((entry) => entry.verb === "clear_orphaned")).toEqual([]);
+  });
+
   it("Given a relisted ask, When its held answer is re-held as on a plugin reload, Then the record carries the hold's messages and reason and the ask stays listed", async () => {
     // Given
     await heldDoneAsk();
