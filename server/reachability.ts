@@ -25,10 +25,20 @@ export type OwnerReachOptions = { graceMs?: number; now?: () => number; isDirect
  * or a `paused`/`seeded` row without a non-empty string `cwd` is `unknown`:
  * only a well-formed row naming a path that is not a directory proves the worktree is gone.
  */
+/** Contract: a missing path, or one under a regular file (`ENOTDIR`), is not a directory; any other stat error throws (unknown). */
+function directoryAt(path: string): boolean {
+  try {
+    return statSync(path, { throwIfNoEntry: false })?.isDirectory() ?? false;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOTDIR") return false;
+    throw error;
+  }
+}
+
 export function ownerReach(
   presence: (agentId: string) => Promise<PaseoPresence>,
   restoreList: string,
-  { graceMs = ARCHIVE_GRACE_MS, now = () => Date.now(), isDirectory = (path) => statSync(path, { throwIfNoEntry: false })?.isDirectory() ?? false }: OwnerReachOptions = {},
+  { graceMs = ARCHIVE_GRACE_MS, now = () => Date.now(), isDirectory = directoryAt }: OwnerReachOptions = {},
 ): (agentId: string) => Promise<Reach> {
   return async (agentId) => {
     let seen: PaseoPresence;

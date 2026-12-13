@@ -183,6 +183,42 @@ describe("ownerReach", () => {
     expect(result).toEqual({ reachable: "unknown", reason: `restore list ${restoreList} line 2 names ${AGENT} but is not a row` });
   });
 
+  it("Given a malformed row naming the owner with an escaped id before another agent's row, When its reach is checked, Then it is unknown", async () => {
+    // Given: an older resumed row, then a bad row whose id is \\u-escaped so its raw text does not contain the id
+    const escaped = AGENT.replace("a", "\\u0061");
+    rows({ agentId: AGENT, event: "resumed", cwd: dir });
+    appendFileSync(restoreList, `{"agentId":"${escaped}","event":" ","cwd":"${dir}"}\n${JSON.stringify({ agentId: "agent-2", event: "paused", cwd: dir })}\n`);
+    const reach = ownerReach(seen("archived"), restoreList);
+    // When
+    const result = await reach(AGENT);
+    // Then
+    expect(result).toEqual({ reachable: "unknown", reason: `restore list ${restoreList} line 2 names ${AGENT} but is not a row` });
+  });
+
+  it("Given an unparsable row in the middle of the restore list, When an owner it may name is checked, Then it is unknown", async () => {
+    // Given
+    rows({ agentId: AGENT, event: "resumed", cwd: dir });
+    appendFileSync(restoreList, `not json\n${JSON.stringify({ agentId: "agent-2", event: "paused", cwd: dir })}\n`);
+    const reach = ownerReach(seen("archived"), restoreList);
+    // When
+    const result = await reach(AGENT);
+    // Then
+    expect(result).toEqual({ reachable: "unknown", reason: `restore list ${restoreList} line 2 is not a row and names no agent` });
+  });
+
+  it("Given an archived owner whose paused row names a path under a regular file, When its reach is checked, Then it is unreachable", async () => {
+    // Given
+    const file = join(dir, "was-a-folder");
+    writeFileSync(file, "a file now");
+    const worktree = join(file, "worktree");
+    rows({ agentId: AGENT, event: "paused", cwd: worktree });
+    const reach = ownerReach(seen("archived"), restoreList);
+    // When
+    const result = await reach(AGENT);
+    // Then
+    expect(result).toEqual({ reachable: false, reason: `restore row worktree ${worktree} is gone or not a directory` });
+  });
+
   it("Given an owner archived 1 minute ago with no restore row, When its reach is checked, Then it is unknown", async () => {
     // Given
     rows({ agentId: "agent-2", event: "paused", cwd: dir });

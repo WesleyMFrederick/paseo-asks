@@ -97,6 +97,16 @@ export interface WellFormedRow {
 /** {@link readLatestRow}: the agent's latest row, no row, or `unknown` when the list cannot be trusted. */
 export type RestoreRead = { kind: "row"; row: WellFormedRow } | { kind: "none" } | { kind: "unknown"; reason: string };
 
+/** The agent id a line decodes to, if it is a JSON object with a string `agentId`. */
+function decodedAgentId(line: string): string | undefined {
+  try {
+    const row: unknown = JSON.parse(line);
+    return typeof row === "object" && row !== null && !Array.isArray(row) && "agentId" in row && typeof row.agentId === "string" ? row.agentId : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function wellFormed(row: unknown): row is WellFormedRow {
   if (typeof row !== "object" || row === null || Array.isArray(row) || !("agentId" in row) || !("event" in row)) return false;
   const { agentId, event } = row;
@@ -106,7 +116,7 @@ function wellFormed(row: unknown): row is WellFormedRow {
 /**
  * The agent's latest restore-list row, read and checked in one file read, for decisions that must not guess.
  * Contract: a missing or unreadable list, a last line that is not a well-formed row (a write in progress, a truncated
- * row, no agent id, an event the governor does not write such as `" "`), or any such line naming the agent is
+ * row, no agent id, an event the governor does not write such as `" "`), any such line naming the agent (by its decoded id or its raw text), or any such line naming no agent at all, is
  * `unknown`; skipping it could select an older row.
  */
 export function readLatestRow(restoreList: string, agentId: string): RestoreRead {
@@ -127,8 +137,12 @@ export function readLatestRow(restoreList: string, agentId: string): RestoreRead
     }
   });
   if (lines.length && !rows.at(-1)) return { kind: "unknown", reason: `restore list ${restoreList} ends in a line that is not a row` };
-  const broken = lines.findIndex((line, index) => !rows[index] && line.includes(agentId));
+  // A bad line is skipped only when it decodes to an object naming another agent: a raw text match misses an escaped id.
+  const owners = lines.map((line, index) => (rows[index] ? rows[index]!.agentId : decodedAgentId(line)));
+  const broken = lines.findIndex((line, index) => !rows[index] && (line.includes(agentId) || owners[index] === agentId));
   if (broken >= 0) return { kind: "unknown", reason: `restore list ${restoreList} line ${broken + 1} names ${agentId} but is not a row` };
+  const unattributed = owners.findIndex((owner) => owner === undefined);
+  if (unattributed >= 0) return { kind: "unknown", reason: `restore list ${restoreList} line ${unattributed + 1} is not a row and names no agent` };
   const row = rows.filter((row) => row?.agentId === agentId).at(-1);
   return row ? { kind: "row", row } : { kind: "none" };
 }
