@@ -92,8 +92,8 @@ export default function contribute(server: PluginServerContext) {
     ? ownerReach(async (agentId): Promise<PaseoPresence> => {
         const handle = requirePaseo().agents.ref(agentId);
         const found = await handle.refresh();
-        if (!found) return "gone";
-        return handle.archivedAt ? "archived" : "live";
+        if (!found) return { state: "gone" };
+        return handle.archivedAt ? { state: "archived", archivedAt: handle.archivedAt } : { state: "live" };
       }, wakeConfig.restoreList)
     : null;
   if (!reach) console.error("[asks] no wake.json; the reachability sweep is off, so asks of unreachable owners stay listed");

@@ -68,7 +68,7 @@ Configure it with `wake.json` in the data folder (`~/.paseo/plugin-data/asks/wak
 
 ### Owners that can never be woken
 
-With `wake.json` in place, the plugin checks every 10 minutes whether each listed ask's owner can still hear an answer. An owner can not when it has no Paseo record, or it is archived and its latest restore-list row is missing, is not `paused` or `seeded`, or names a worktree (`cwd`) that no longer exists. A paused owner whose row and worktree are intact stays reachable: answering wakes it. A failed lookup changes nothing.
+With `wake.json` in place, the plugin checks every 10 minutes whether each listed ask's owner can still hear an answer. An owner can not when it has no Paseo record, or it is archived and its latest restore-list row is missing, is not `paused` or `seeded`, or names a worktree (`cwd`) that no longer exists. A paused owner whose row and worktree are intact stays reachable: answering wakes it. A failed lookup changes nothing. An owner archived less than 30 minutes ago (or with no archive time) is not judged yet: a pause archives first and may still be writing its restore row.
 
 - An open ask of such an owner is closed through `/close`, with a reason that says to re-raise or queue the work if it is still wanted.
 - A closed ask whose answer is held for such an owner drops that answer from the outbox and stops showing *not delivered*, so it leaves the list.

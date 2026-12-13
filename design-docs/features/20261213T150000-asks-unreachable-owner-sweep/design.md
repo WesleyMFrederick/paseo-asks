@@ -17,6 +17,7 @@ An ask stays listed only while its owner can still hear an answer. A closed ask'
 | Owner | Reachable |
 |---|---|
 | Paseo record, not archived (running, idle, closed) | yes |
+| Archived less than 30 minutes ago, or archive time missing (a pause may still be writing its row) | unknown: not judged yet |
 | Archived, latest restore row `paused` or `seeded`, and its `cwd` exists | yes (answering wakes it) |
 | Archived, no restore row | no |
 | Archived, latest restore row `resumed` (archived again outside the governor) | no |

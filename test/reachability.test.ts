@@ -11,6 +11,11 @@ import { stillListed } from "../shared/asks";
 
 const WS = "wks_1";
 const AGENT = "agent-1";
+/** An archive time far older than the grace period, so the restore list is judged. */
+const LONG_AGO = "2026-01-01T00:00:00.000Z";
+const presenceOf = (state: PaseoPresence["state"], archivedAt = LONG_AGO): PaseoPresence =>
+  state === "archived" ? { state, archivedAt } : { state };
+const minutesAgo = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
 
 class FakeCourier implements Courier {
   states = new Map<string, AgentState>();
@@ -30,7 +35,7 @@ describe("ownerReach", () => {
   let dir: string;
   let restoreList: string;
   const rows = (...lines: object[]) => writeFileSync(restoreList, lines.map((line) => JSON.stringify(line)).join("\n") + "\n");
-  const presenceOf = (presence: PaseoPresence) => async () => presence;
+  const seen = (state: PaseoPresence["state"], archivedAt?: string) => async () => presenceOf(state, archivedAt);
 
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), "asks-reach-"));
@@ -39,7 +44,7 @@ describe("ownerReach", () => {
 
   it("Given an owner with no Paseo record, When its reach is checked, Then it is unreachable", async () => {
     // Given
-    const reach = ownerReach(presenceOf("gone"), restoreList);
+    const reach = ownerReach(seen("gone"), restoreList);
     // When
     const result = await reach(AGENT);
     // Then
@@ -48,7 +53,7 @@ describe("ownerReach", () => {
 
   it("Given a live owner, When its reach is checked, Then it is reachable", async () => {
     // Given
-    const reach = ownerReach(presenceOf("live"), restoreList);
+    const reach = ownerReach(seen("live"), restoreList);
     // When
     const result = await reach(AGENT);
     // Then
@@ -58,7 +63,7 @@ describe("ownerReach", () => {
   it.each(["paused", "seeded"])("Given an archived owner whose latest row is %s with an existing cwd, When its reach is checked, Then it is reachable", async (event) => {
     // Given
     rows({ agentId: AGENT, event: "resumed", cwd: dir }, { agentId: AGENT, event, cwd: dir });
-    const reach = ownerReach(presenceOf("archived"), restoreList);
+    const reach = ownerReach(seen("archived"), restoreList);
     // When
     const result = await reach(AGENT);
     // Then
@@ -69,7 +74,7 @@ describe("ownerReach", () => {
     // Given
     const gone = join(dir, "deleted-worktree");
     rows({ agentId: AGENT, event: "paused", cwd: gone });
-    const reach = ownerReach(presenceOf("archived"), restoreList);
+    const reach = ownerReach(seen("archived"), restoreList);
     // When
     const result = await reach(AGENT);
     // Then
@@ -79,7 +84,7 @@ describe("ownerReach", () => {
   it("Given an archived owner with no restore row, When its reach is checked, Then it is unreachable", async () => {
     // Given
     rows({ agentId: "agent-2", event: "paused", cwd: dir });
-    const reach = ownerReach(presenceOf("archived"), restoreList);
+    const reach = ownerReach(seen("archived"), restoreList);
     // When
     const result = await reach(AGENT);
     // Then
@@ -89,7 +94,7 @@ describe("ownerReach", () => {
   it("Given an archived owner whose latest row is resumed, When its reach is checked, Then it is unreachable", async () => {
     // Given
     rows({ agentId: AGENT, event: "paused", cwd: dir }, { agentId: AGENT, event: "resumed", cwd: dir });
-    const reach = ownerReach(presenceOf("archived"), restoreList);
+    const reach = ownerReach(seen("archived"), restoreList);
     // When
     const result = await reach(AGENT);
     // Then
@@ -98,11 +103,41 @@ describe("ownerReach", () => {
 
   it("Given an archived owner and a restore list that does not exist, When its reach is checked, Then it is unknown", async () => {
     // Given
-    const reach = ownerReach(presenceOf("archived"), restoreList);
+    const reach = ownerReach(seen("archived"), restoreList);
     // When
     const result = await reach(AGENT);
     // Then
     expect(result).toEqual({ reachable: "unknown", reason: `restore list ${restoreList} is missing` });
+  });
+
+  it("Given an owner archived 1 minute ago with no restore row, When its reach is checked, Then it is unknown", async () => {
+    // Given
+    rows({ agentId: "agent-2", event: "paused", cwd: dir });
+    const reach = ownerReach(seen("archived", minutesAgo(1)), restoreList);
+    // When
+    const result = await reach(AGENT);
+    // Then
+    expect(result).toEqual({ reachable: "unknown", reason: "archived 1 min ago; waiting 30 min for a restore row" });
+  });
+
+  it("Given an owner archived 31 minutes ago with no restore row, When its reach is checked, Then it is unreachable", async () => {
+    // Given
+    rows({ agentId: "agent-2", event: "paused", cwd: dir });
+    const reach = ownerReach(seen("archived", minutesAgo(31)), restoreList);
+    // When
+    const result = await reach(AGENT);
+    // Then
+    expect(result).toEqual({ reachable: false, reason: "archived with no restore row" });
+  });
+
+  it("Given an archived owner with no archive time, When its reach is checked, Then it is unknown", async () => {
+    // Given
+    rows({ agentId: "agent-2", event: "paused", cwd: dir });
+    const reach = ownerReach(async () => ({ state: "archived" }), restoreList);
+    // When
+    const result = await reach(AGENT);
+    // Then
+    expect(result).toEqual({ reachable: "unknown", reason: "archive time is missing; waiting 30 min for a restore row" });
   });
 
   it("Given the Paseo lookup throws, When its reach is checked, Then it is unknown", async () => {
@@ -137,7 +172,7 @@ describe("sweepUnreachable", () => {
     courier = new FakeCourier();
     outbox = new Outbox(dir, courier, undeliveredHooks(store));
     log = [];
-    presence = async () => "live";
+    presence = async () => presenceOf("live");
     // As the plugin maps it: an archived or unknown owner is "gone" to close().
     service = new AsksService(store, outbox, async () => WS, (entry) => log.push(entry), () => {}, async () => (courier.states.get(AGENT) === "archived" ? "gone" : "idle"));
   });
@@ -147,7 +182,7 @@ describe("sweepUnreachable", () => {
     await service.callTool(AGENT, "ask_create", question);
     courier.states.set(AGENT, "archived");
     await service.act({ workspaceId: WS, id: "A1", verb: "done", note: "eu-central" });
-    presence = async () => "archived";
+    presence = async () => presenceOf("archived");
   };
 
   it("Given a done ask whose answer is held for an owner archived with no restore row, When the sweep runs, Then the answer is dropped for good and the ask is no longer listed", async () => {
@@ -185,7 +220,7 @@ describe("sweepUnreachable", () => {
     // Given
     await service.callTool(AGENT, "ask_create", question);
     courier.states.set(AGENT, "archived");
-    presence = async () => "gone";
+    presence = async () => presenceOf("gone");
     // When
     const result = await service.sweepUnreachable(reach());
     // Then
@@ -205,7 +240,7 @@ describe("sweepUnreachable", () => {
     courier.states.set(AGENT, "archived");
     await service.act({ workspaceId: WS, id: "A2", verb: "reply", note: "zone b" });
     writeFileSync(restoreList, JSON.stringify({ agentId: AGENT, event: "paused", cwd: dir }) + "\n");
-    presence = async () => "archived";
+    presence = async () => presenceOf("archived");
     const before = store.list();
     // When
     const result = await service.sweepUnreachable(reach());
@@ -226,11 +261,23 @@ describe("sweepUnreachable", () => {
     expect(store.get(WS, "A1")?.status).toBe("in_progress");
   });
 
+  it("Given an open ask of an owner archived 1 minute ago with no restore row, When the sweep runs, Then it stays open", async () => {
+    // Given
+    await service.callTool(AGENT, "ask_create", question);
+    courier.states.set(AGENT, "archived");
+    presence = async () => presenceOf("archived", minutesAgo(1));
+    // When
+    const result = await service.sweepUnreachable(reach());
+    // Then
+    expect(result).toEqual({ closed: [], cleared: [] });
+    expect(store.get(WS, "A1")?.status).toBe("in_progress");
+  });
+
   it("Given an open ask of an archived owner and a restore list that does not exist, When the sweep runs, Then it stays open", async () => {
     // Given
     await service.callTool(AGENT, "ask_create", question);
     courier.states.set(AGENT, "archived");
-    presence = async () => "archived";
+    presence = async () => presenceOf("archived");
     restoreList = join(dir, "moved-away.jsonl");
     // When
     const result = await service.sweepUnreachable(reach());

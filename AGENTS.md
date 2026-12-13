@@ -18,7 +18,7 @@ Paseo plugin: agents record what they need from the human (asks) via MCP; Paseo 
 - Claude plan mode prompts even for `toolPolicy.preapproved` MCP tools; the server auto-allows `mcp__asks__*` via `agent.permission_requested`.
 - Plugin subprocess runs under Paseo's Electron helper: the bridge runs with `ELECTRON_RUN_AS_NODE=1`.
 - An archived owner is woken before a send only through `wake.json` in the data folder (`{ restoreList, command, cwd?, timeoutMs? }`, see README "Paused owners"): its latest restore-list row must be `paused`. Without the file, answers to archived owners are held on the ask (`undelivered`), never dropped.
-- Reachability sweep (`server/reachability.ts`, `AsksService.sweepUnreachable`, every 10 min, only with `wake.json`): an owner with no Paseo record, or archived with no `paused`/`seeded` latest restore row or with that row's `cwd` gone, can never hear an answer. Its open asks are closed through `close()`; held answers on its closed asks are dropped (`Outbox.discard`) and `undelivered` cleared, logged as `clear_undelivered`. A failed lookup does nothing. See README "Owners that can never be woken".
+- Reachability sweep (`server/reachability.ts`, `AsksService.sweepUnreachable`, every 10 min, only with `wake.json`): an owner with no Paseo record, or archived with no `paused`/`seeded` latest restore row or with that row's `cwd` gone, can never hear an answer. Its open asks are closed through `close()`; held answers on its closed asks are dropped (`Outbox.discard`) and `undelivered` cleared, logged as `clear_undelivered`. A failed lookup does nothing; an owner archived under 30 min ago (`ARCHIVE_GRACE_MS`) is `unknown`, since a pause may still be writing its row. See README "Owners that can never be woken".
 
 ## Commands
 
