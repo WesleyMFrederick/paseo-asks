@@ -460,6 +460,8 @@ export class AsksService {
    * leaves the list. Nothing is deleted: the record and the outbox entries stay, so an owner that comes back still gets them. An
    * `unknown` reach changes nothing. Each agent is looked up once per sweep to pick asks to mark; per-ask failures are
    * logged and skipped.
+   * Contract: with `ownerReach` (reachability.ts), a restore list whose last line is malformed makes every lookup, cached or fresh,
+   * `unknown` (gone and live owners too), so that sweep closes, marks, relists and clears nothing and logs no line.
    * Contract: every target is looked up again (uncached) right before a mark or relist, and the current owner right
    * before an `orphaned` clear; a mark needs every target unreachable, a relist one target reachable, a clear the
    * current owner reachable (`unknown` never counts). Inside the store lock the write happens only

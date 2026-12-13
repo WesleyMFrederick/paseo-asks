@@ -1,5 +1,5 @@
 import { statSync } from "node:fs";
-import { readLatestRow } from "./wake";
+import { readLatestRow, tornTail } from "./wake";
 
 /** Whether an ask's owner can still hear an answer. `unknown`: a lookup failed, so nothing may be done about it. */
 export type Reach = { reachable: true } | { reachable: false; reason: string } | { reachable: "unknown"; reason: string };
@@ -24,6 +24,9 @@ export type OwnerReachOptions = { graceMs?: number; now?: () => number; isDirect
  * Contract: a malformed row (no trimmed non-empty agent id or `cwd`, or an event the governor does not write; see
  * {@link readLatestRow}), as the owner's latest row or as the list's last line whoever it names, is `unknown`:
  * only a well-formed row naming a path that is not a directory proves the worktree is gone.
+ * Contract: while the list's last line is not a well-formed row ({@link tornTail}), every owner is `unknown`, a gone
+ * or live one too: the list is checked before any definitive answer, so no lookup of a sweep can close, mark, relist or
+ * clear while a write may be in progress.
  */
 /** Contract: a missing path, or one under a regular file (`ENOTDIR`), is not a directory; any other stat error throws (unknown). */
 function directoryAt(path: string): boolean {
@@ -47,6 +50,9 @@ export function ownerReach(
     } catch (error) {
       return { reachable: "unknown", reason: `owner lookup failed: ${error instanceof Error ? error.message : String(error)}` };
     }
+    // A torn last line may be any agent's pause in progress: no answer, gone or live, is trusted until it is whole.
+    const torn = tornTail(restoreList);
+    if (torn !== undefined) return { reachable: "unknown", reason: torn };
     if (seen.state === "gone") return { reachable: false, reason: "no Paseo record" };
     if (seen.state === "live") return { reachable: true };
     // A pause archives first and writes its restore row after; judging inside that window would close a pausing owner's asks.

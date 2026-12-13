@@ -122,6 +122,32 @@ function wellFormed(row: unknown): row is WellFormedRow {
   return isText(agentId) && RESTORE_EVENTS.some((known) => known === event) && isText(cwd);
 }
 
+/** The line as a {@link WellFormedRow}, or undefined when it is not JSON or not a row the governor could have written. */
+function parsedRow(line: string): WellFormedRow | undefined {
+  try {
+    const row: unknown = JSON.parse(line);
+    return wellFormed(row) ? row : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Why the restore list cannot be trusted at all: its last non-blank line is not a {@link WellFormedRow} (a write in
+ * progress, maybe a pause of any agent). Undefined otherwise, including a missing or unreadable list, which proves
+ * nothing about a write in progress ({@link readLatestRow} judges those for an archived owner).
+ */
+export function tornTail(restoreList: string): string | undefined {
+  let text: string;
+  try {
+    text = readFileSync(restoreList, "utf8");
+  } catch {
+    return undefined;
+  }
+  const last = text.split("\n").filter((line) => line.trim()).at(-1);
+  return last !== undefined && !parsedRow(last) ? `restore list ${restoreList} ends in a line that is not a row` : undefined;
+}
+
 /**
  * The agent's latest restore-list row, read and checked in one file read, for decisions that must not guess.
  * Contract: a missing or unreadable list, a last line that is not a well-formed row ({@link WellFormedRow}: a write in
@@ -139,14 +165,7 @@ export function readLatestRow(restoreList: string, agentId: string): RestoreRead
     return { kind: "unknown", reason: `cannot read restore list ${restoreList}: ${error instanceof Error ? error.message : String(error)}` };
   }
   const lines = text.split("\n").filter((line) => line.trim());
-  const rows = lines.map((line): WellFormedRow | undefined => {
-    try {
-      const row: unknown = JSON.parse(line);
-      return wellFormed(row) ? row : undefined;
-    } catch {
-      return undefined;
-    }
-  });
+  const rows = lines.map(parsedRow);
   if (lines.length && !rows.at(-1)) return { kind: "unknown", reason: `restore list ${restoreList} ends in a line that is not a row` };
   // A bad line is skipped only when it decodes to an object naming another agent: a raw text match misses an escaped id.
   const owners = lines.map((line, index) => (rows[index] ? rows[index]!.agentId : decodedAgentId(line)));

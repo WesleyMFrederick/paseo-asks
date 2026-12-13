@@ -301,6 +301,18 @@ describe("ownerReach", () => {
     // Then
     expect(result).toEqual({ reachable: "unknown", reason: "owner lookup failed: No daemon session yet" });
   });
+
+  it("Given a restore list whose final line is malformed, When a gone owner and a live owner are checked, Then both are unknown", async () => {
+    // Given: the list's last line is another agent's row cut mid-write
+    writeFileSync(restoreList, `${JSON.stringify({ agentId: "agent-9", event: "resumed", cwd: dir })}\n{"agentId":"agent-9","event":"pau\n`);
+    const torn = { reachable: "unknown", reason: `restore list ${restoreList} ends in a line that is not a row` };
+    // When
+    const gone = await ownerReach(seen("gone"), restoreList)(AGENT);
+    const live = await ownerReach(seen("live"), restoreList)(AGENT);
+    // Then
+    expect(gone).toEqual(torn);
+    expect(live).toEqual(torn);
+  });
 });
 
 describe("sweepUnreachable", () => {
@@ -760,6 +772,44 @@ describe("sweepUnreachable", () => {
     expect(store.list()).toEqual(before);
     expect(outbox.held(AGENT)).toHaveLength(1);
     expect(log).toHaveLength(logged);
+  });
+
+  it("Given a restore list whose final line is malformed, When the sweep runs over an open ask with a gone owner, an abandonable closed ask, an abandoned ask whose target is live, and an orphaned listed ask whose owner is live, Then nothing is closed, marked, relisted or cleared and no sweep line is logged", async () => {
+    // Given: AGENT (open ask) and agent-held (held answer) have no Paseo record; agent-back and agent-orphan are live
+    const owners = { open: AGENT, held: "agent-held", back: "agent-back", orphan: "agent-orphan" };
+    const presences = new Map<string, PaseoPresence>([[owners.open, presenceOf("gone")], [owners.held, presenceOf("gone")], [owners.back, presenceOf("live")], [owners.orphan, presenceOf("live")]]);
+    const byAgent = () => ownerReach(async (agentId) => presences.get(agentId)!, restoreList);
+    courier.states.set(AGENT, "archived");
+    const at = new Date().toISOString();
+    const held = (id: string) => ({ at, reason: "owner archived", messages: [{ id, text: "eu-central" }] });
+    const create = async (agentId: string, patch: Parameters<AskStore["update"]>[2]) => {
+      await service.callTool(agentId, "ask_create", question);
+      const ask = store.list().find((ask) => ask.ownerAgentId === agentId)!;
+      if (Object.keys(patch).length) await store.update(ask.workspaceId, ask.id, patch, { touch: false });
+      return `${ask.workspaceId}/${ask.id}`;
+    };
+    const open = await create(owners.open, {});
+    const markable = await create(owners.held, { status: "done", undelivered: held("m-held") });
+    const relistable = await create(owners.back, { status: "done", undelivered: { ...held("m-back"), abandoned: { at, reason: "owner gone" } } });
+    const clearable = await create(owners.orphan, { status: "done", orphaned: true, undelivered: held("m-orphan") });
+    const whole = JSON.stringify({ agentId: "agent-9", event: "resumed", cwd: dir });
+    writeFileSync(restoreList, `${whole}\n{"agentId":"agent-9","event":"pau\n`);
+    const before = store.list();
+    const logged = log.length;
+    // When
+    const result = await service.sweepUnreachable(byAgent());
+    // Then
+    expect(result).toEqual({ closed: [], abandoned: [], relisted: [] });
+    expect(store.list()).toEqual(before);
+    expect(log).toHaveLength(logged);
+
+    // When: the last line is whole again (control: the same asks are acted on)
+    writeFileSync(restoreList, `${whole}\n`);
+    const after = await service.sweepUnreachable(byAgent());
+    // Then
+    expect(after).toEqual({ closed: [open], abandoned: [markable], relisted: [relistable] });
+    const [workspaceId, id] = clearable.split("/");
+    expect(store.get(workspaceId!, id!)?.orphaned).toBeUndefined();
   });
 });
 
