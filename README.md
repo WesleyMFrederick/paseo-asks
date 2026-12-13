@@ -48,7 +48,7 @@ agent ──stdio MCP──▶ bridge.mjs ──HTTP 127.0.0.1──▶ plugin s
 
 ## Paused owners
 
-A thread the agent governor (`bun run agent-governor pause`, in cc-workflows-plugin) paused is archived in Paseo and has a `paused` row in the governor's restore list. When you act on an ask whose owner is archived, the plugin runs a resume command for that owner, but only when its latest restore-list row is `paused`; then it sends the answer as usual. Threads archived for other reasons stay archived.
+A thread the agent governor (`bun run agent-governor pause`, in cc-workflows-plugin) paused is archived in Paseo and has a `paused` row in the governor's restore list. When you act on an ask whose owner is archived, the plugin runs a resume command for that owner, but only when its latest restore-list row is `paused` or `seeded` (the governor's row for a thread archived before the governor existed; `agent-governor resume` accepts both); then it sends the answer as usual. Threads archived for other reasons stay archived.
 
 Only your action wakes an owner, and one action wakes at most one owner (the ask's): a resume is heavy. The 20 s flush, a turn end, a side chat's message and a reassign never wake anyone; an answer they find for an archived owner is held with "owner is paused; it is woken on your next action on this ask".
 
@@ -68,11 +68,12 @@ Configure it with `wake.json` in the data folder (`~/.paseo/plugin-data/asks/wak
 
 ### Owners that can never be woken
 
-With `wake.json` in place, the plugin checks every 10 minutes whether each listed ask's owner can still hear an answer. An owner can not when it has no Paseo record, or it is archived and its latest restore-list row is missing, is not `paused` or `seeded`, or names a worktree (`cwd`) that no longer exists. A paused owner whose row and worktree are intact stays reachable: answering wakes it. A failed lookup changes nothing. An owner archived less than 30 minutes ago (or with no archive time) is not judged yet: a pause archives first and may still be writing its restore row.
+With `wake.json` in place, the plugin checks every 10 minutes whether each listed ask's owner can still hear an answer. An owner can not when it has no Paseo record, or it is archived and its latest restore-list row is missing, is not `paused` or `seeded`, or names a worktree (`cwd`) that no longer exists. A paused owner whose row and worktree are intact stays reachable: answering wakes it. A failed lookup changes nothing, and so does a restore list that is missing, unreadable, or has a torn row (a last line, or a line naming the owner, that is not a whole row). An owner archived less than 30 minutes ago (or with no archive time) is not judged yet: a pause archives first and may still be writing its restore row.
 
-- An open ask of such an owner is closed through `/close`, with a reason that says to re-raise or queue the work if it is still wanted.
-- A closed ask whose answer is held for such an owner drops that answer from the outbox and stops showing *not delivered*, so it leaves the list.
-- Each close and each cleared answer is a line in `act-log.jsonl` (`verb` `close` or `clear_undelivered`, `by` `asks-reachability-sweep`).
+- An open ask of such an owner is closed through `/close`, with a reason that says to re-raise or queue the work if it is still wanted. If the ask was answered or moved to another owner while its owner was looked up, it is left as it is.
+- A closed ask whose answer is held for such an owner drops that answer from the outbox and stops showing *not delivered*, so it leaves the list. The owner is looked up again just before the drop, in step with deliveries: an owner that came back (or a lookup that now fails) keeps the answer, and an answer a delivery sent meanwhile is not dropped.
+- Each close and each cleared answer is a line in `act-log.jsonl` (`verb` `close` or `clear_undelivered`, `by` `asks-reachability-sweep`); `dropped` counts only the answers actually dropped. The line is written before anything is dropped: if it cannot be written, nothing is dropped.
+- A pending answer that cannot go out yet (its owner is running) does not hold the check back.
 - Without `wake.json` the check is off: no archived owner is ever wakeable then, and nothing is closed or dropped.
 
 ## Delivery contract

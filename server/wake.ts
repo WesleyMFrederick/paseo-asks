@@ -84,6 +84,38 @@ export function latestRow(restoreList: string, agentId: string): RestoreRow | un
     .at(-1);
 }
 
+/** {@link readLatestRow}: the agent's latest row, no row, or `unknown` when the list cannot be trusted. */
+export type RestoreRead = { kind: "row"; row: RestoreRow } | { kind: "none" } | { kind: "unknown"; reason: string };
+
+/**
+ * The agent's latest restore-list row, read and checked in one file read, for decisions that must not guess.
+ * Contract: a missing or unreadable list, a last line that is not a row (a write in progress or a truncated row), or
+ * any line naming the agent that is not a row is `unknown`; skipping it could select an older row.
+ */
+export function readLatestRow(restoreList: string, agentId: string): RestoreRead {
+  let text: string;
+  try {
+    text = readFileSync(restoreList, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { kind: "unknown", reason: `restore list ${restoreList} is missing` };
+    return { kind: "unknown", reason: `cannot read restore list ${restoreList}: ${error instanceof Error ? error.message : String(error)}` };
+  }
+  const lines = text.split("\n").filter((line) => line.trim());
+  const rows = lines.map((line): RestoreRow | undefined => {
+    try {
+      const row: unknown = JSON.parse(line);
+      return typeof row === "object" && row !== null && !Array.isArray(row) ? (row as RestoreRow) : undefined;
+    } catch {
+      return undefined;
+    }
+  });
+  if (lines.length && !rows.at(-1)) return { kind: "unknown", reason: `restore list ${restoreList} ends in a line that is not a row` };
+  const broken = lines.findIndex((line, index) => !rows[index] && line.includes(agentId));
+  if (broken >= 0) return { kind: "unknown", reason: `restore list ${restoreList} line ${broken + 1} names ${agentId} but is not a row` };
+  const row = rows.filter((row) => row?.agentId === agentId).at(-1);
+  return row ? { kind: "row", row } : { kind: "none" };
+}
+
 function latestEvent(restoreList: string, agentId: string): string | undefined {
   const event = latestRow(restoreList, agentId)?.event;
   return event === undefined ? undefined : String(event);
@@ -112,7 +144,10 @@ function lastLine(text: string): string | undefined {
   return text.split("\n").map((line) => line.trim()).filter(Boolean).at(-1);
 }
 
-/** Wakes an archived owner through the configured command, only when its latest restore-list row is `paused`. */
+/**
+ * Wakes an archived owner through the configured command, only when its latest restore-list row is `paused` or
+ * `seeded` (a governor row for an agent archived before the governor existed); `agent-governor resume` accepts both.
+ */
 export function governorWaker(config: WakeConfig | null, run: Runner = execRunner): (agentId: string) => Promise<WakeResult> {
   return async (agentId) => {
     if (!config) return { kind: "not_paused", reason: "no wake command configured" };
@@ -123,7 +158,7 @@ export function governorWaker(config: WakeConfig | null, run: Runner = execRunne
       return { kind: "failed", reason: `cannot read restore list ${config.restoreList}: ${error instanceof Error ? error.message : String(error)}` };
     }
     if (event === undefined) return { kind: "not_paused", reason: "no governor restore row" };
-    if (event !== "paused") return { kind: "not_paused", reason: `latest restore event is ${event}` };
+    if (event !== "paused" && event !== "seeded") return { kind: "not_paused", reason: `latest restore event is ${event}` };
     const command = config.command.map((part) => part.replaceAll("{agentId}", agentId));
     try {
       const { code, stdout, stderr } = await run(command, { cwd: config.cwd, timeoutMs: config.timeoutMs ?? DEFAULT_TIMEOUT_MS });

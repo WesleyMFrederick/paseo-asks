@@ -147,6 +147,14 @@ export class AskAlreadyClosedError extends Error {
   }
 }
 
+/** The ask moved to another owner while its owner was looked up. */
+export class AskOwnerChangedError extends Error {
+  override readonly name = "AskOwnerChangedError";
+  constructor(detail: string) {
+    super(`AskOwnerChangedError: ${detail}`);
+  }
+}
+
 /** No ask with that workspace and id. */
 export class AskNotFoundError extends Error {
   override readonly name = "AskNotFoundError";
@@ -396,6 +404,8 @@ export class AsksService {
   /**
    * Mark done an open ask whose owner is closed or gone, with the reason as its outcome. Tells nobody (the owner is
    * closed). Refuses, changing nothing, when the owner is live or the ask is closed or missing.
+   * Contract: the ask is closed only if, inside the store lock, it is still open with the owner that was looked up; an
+   * answer or a reassign during the lookup wins (AskAlreadyClosedError, AskOwnerChangedError).
    */
   async close({ workspaceId, id, reason, by }: z.output<typeof CloseInputSchema>): Promise<{ ask: Ask }> {
     const base = { verb: "close" as const, workspaceId, id, by, reason };
@@ -405,7 +415,13 @@ export class AsksService {
       const ask = this.requireOpen(workspaceId, id);
       seen.ownerState = await this.ownerState(ask.ownerAgentId);
       this.requireOwnerClosed(ask, seen.ownerState);
-      const closed = await this.store.update(workspaceId, id, { status: "done", outcome: { note: reason, by: "agent", at: new Date().toISOString() } });
+      const stillSame = (current: Ask) => {
+        if (!OPEN_STATUSES.includes(current.status)) throw new AskAlreadyClosedError(`${workspaceId}/${id} became ${current.status} while its owner was looked up. Nothing was changed.`);
+        if (current.ownerAgentId !== ask.ownerAgentId) {
+          throw new AskOwnerChangedError(`${workspaceId}/${id} moved from ${ask.ownerAgentId} to ${current.ownerAgentId} while its owner was looked up. Nothing was changed.`);
+        }
+      };
+      const closed = await this.store.update(workspaceId, id, { status: "done", outcome: { note: reason, by: "agent", at: new Date().toISOString() } }, { inLock: stillSame });
       this.log({ at: new Date().toISOString(), ...base, ownerAgentId: ask.ownerAgentId, ownerState: seen.ownerState, before: ask.status, after: closed.status });
       return { ask: closed };
     } catch (error) {
@@ -418,15 +434,22 @@ export class AsksService {
    * Clears asks whose owner can never hear an answer. First each open ask with an unreachable owner is closed through
    * `close()` (which re-checks the owner and logs), with the reason as its outcome. Then, on each closed ask, the
    * never-sent answers whose target is unreachable leave the outbox and the ask's `undelivered` record, so a restart
-   * cannot re-hold them. An `unknown` reach changes nothing. Each agent is looked up once per sweep; per-ask failures
-   * are logged and skipped. Returns the `workspaceId/id` of every ask closed or cleared.
+   * cannot re-hold them. An `unknown` reach changes nothing. Each agent is looked up once per sweep to pick candidates;
+   * per-ask failures are logged and skipped.
+   * Contract: a drop is decided inside the outbox's serialized discard step: each target's reach is looked up again
+   * there (reachable or unknown keeps the answer), and the act-log line, then the `undelivered` record, are written
+   * before the outbox entries go, so a failed log or record write drops nothing. Answers a competing flush delivered
+   * are not dropped or counted; with nothing dropped there is no log line.
+   * Returns the `workspaceId/id` of every ask closed or cleared.
    */
   async sweepUnreachable(reach: (agentId: string) => Promise<Reach>, by = "asks-reachability-sweep"): Promise<{ closed: string[]; cleared: string[] }> {
+    const lookUp = (agentId: string): Promise<Reach> =>
+      reach(agentId).catch((error): Reach => ({ reachable: "unknown", reason: error instanceof Error ? error.message : String(error) }));
     const looked = new Map<string, Promise<Reach>>();
     const reachOf = (agentId: string): Promise<Reach> => {
       const known = looked.get(agentId);
       if (known) return known;
-      const next = reach(agentId).catch((error): Reach => ({ reachable: "unknown", reason: error instanceof Error ? error.message : String(error) }));
+      const next = lookUp(agentId);
       looked.set(agentId, next);
       return next;
     };
@@ -440,7 +463,7 @@ export class AsksService {
         await this.close({ workspaceId: ask.workspaceId, id: ask.id, reason, by });
         closed.push(`${ask.workspaceId}/${ask.id}`);
       } catch {
-        // close() logged the refusal (a live owner, or the ask closed meanwhile).
+        // close() logged the refusal (a live owner, or the ask closed or moved meanwhile).
       }
     }
 
@@ -458,30 +481,49 @@ export class AsksService {
           .filter((entry) => entry.workspaceId === ask.workspaceId && entry.askId === ask.id && !recorded.some((message) => message.id === entry.id))
           .map((entry) => ({ id: entry.id, target: entry.agentId })),
       ];
-      const droppable: { id: string; target: string; reason: string }[] = [];
+      const targets = new Map<string, string>();
       for (const candidate of candidates) {
-        const target = await reachOf(candidate.target);
-        if (target.reachable === false) droppable.push({ ...candidate, reason: target.reason });
+        if ((await reachOf(candidate.target)).reachable === false) targets.set(candidate.id, candidate.target);
       }
-      if (!droppable.length) continue;
-      const ids = new Set(droppable.map((message) => message.id));
-      const reason = [...new Set(droppable.map((message) => `owner ${message.target} can never be woken: ${message.reason}`))].join("; ");
-      const base = { verb: "clear_undelivered" as const, workspaceId: ask.workspaceId, id: ask.id, by, reason, ownerAgentId: ask.ownerAgentId, before: ask.status };
+      if (!targets.size) continue;
+      const base = { verb: "clear_undelivered" as const, workspaceId: ask.workspaceId, id: ask.id, by, ownerAgentId: ask.ownerAgentId, before: ask.status };
+      const dropped: { id: string; target: string; reason: string }[] = [];
       try {
-        await this.outbox.discard([...ids]);
-        const current = this.store.get(ask.workspaceId, ask.id) ?? ask;
-        const record = current.undelivered;
-        const remaining = (record?.messages ?? []).filter((message) => !ids.has(message.id));
-        const patch = record && remaining.length ? { undelivered: { ...record, messages: remaining } } : { undelivered: undefined, orphaned: undefined };
-        // A hold that landed after the read above would be overwritten; the next sweep retries instead.
-        const unchanged = (latest: Ask) => {
-          if (JSON.stringify(latest.undelivered) !== JSON.stringify(record)) throw new Error(`${ask.workspaceId}/${ask.id} undelivered record changed during the sweep; retried next sweep`);
-        };
-        const updated = await this.store.update(ask.workspaceId, ask.id, patch, { touch: false, inLock: unchanged });
-        this.log({ at: new Date().toISOString(), ...base, after: updated.status, dropped: ids.size });
-        cleared.push(`${ask.workspaceId}/${ask.id}`);
+        await this.outbox.discard([...targets.keys()], async (droppable) => {
+          // Inside the outbox's serialized step: no flush can deliver or hold these meanwhile. A record message with no
+          // outbox entry is dropped from the record alone; a sent one is skipped.
+          const recheck = [
+            ...droppable.map((entry) => ({ id: entry.id, target: entry.agentId })),
+            ...[...targets].filter(([id]) => !this.outbox.get(id)).map(([id, target]) => ({ id, target })),
+          ];
+          for (const message of recheck) {
+            const target = await lookUp(message.target);
+            if (target.reachable === false) dropped.push({ ...message, reason: target.reason });
+          }
+          if (!dropped.length) return [];
+          const ids = new Set(dropped.map((message) => message.id));
+          const current = this.store.get(ask.workspaceId, ask.id) ?? ask;
+          const reason = [...new Set(dropped.map((message) => `owner ${message.target} can never be woken: ${message.reason}`))].join("; ");
+          // Logged before anything is removed: a throw here drops nothing.
+          this.log({ at: new Date().toISOString(), ...base, reason, after: current.status, dropped: ids.size });
+          const record = current.undelivered;
+          const remaining = (record?.messages ?? []).filter((message) => !ids.has(message.id));
+          const patch = record && remaining.length ? { undelivered: { ...record, messages: remaining } } : { undelivered: undefined, orphaned: undefined };
+          // A hold that landed after the read above would be overwritten; the next sweep retries instead.
+          const unchanged = (latest: Ask) => {
+            if (JSON.stringify(latest.undelivered) !== JSON.stringify(record)) throw new Error(`${ask.workspaceId}/${ask.id} undelivered record changed during the sweep; retried next sweep`);
+          };
+          await this.store.update(ask.workspaceId, ask.id, patch, { touch: false, inLock: unchanged });
+          return [...ids];
+        });
+        if (dropped.length) cleared.push(`${ask.workspaceId}/${ask.id}`);
       } catch (error) {
-        this.log({ at: new Date().toISOString(), ...base, error: error instanceof Error ? error.message : String(error) });
+        const reason = [...new Set([...targets.values()].map((target) => `owner ${target} can never be woken`))].join("; ");
+        try {
+          this.log({ at: new Date().toISOString(), ...base, reason, error: error instanceof Error ? error.message : String(error) });
+        } catch (logError) {
+          console.error("[asks] reachability sweep could not log", error, logError);
+        }
       }
     }
     return { closed, cleared };

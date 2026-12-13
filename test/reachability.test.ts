@@ -1,9 +1,10 @@
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
 import { Outbox, type AgentState, type Courier, type WakeResult } from "../server/outbox";
-import { ownerReach, type PaseoPresence } from "../server/reachability";
+import { ownerReach, type PaseoPresence, type Reach } from "../server/reachability";
+import { timerTick } from "../server/timer-tick";
 import { AsksService, type ActLogEntry, type AdminLogEntry } from "../server/service";
 import { AskStore } from "../server/store";
 import { undeliveredHooks } from "../server/undelivered";
@@ -108,6 +109,37 @@ describe("ownerReach", () => {
     const result = await reach(AGENT);
     // Then
     expect(result).toEqual({ reachable: "unknown", reason: `restore list ${restoreList} is missing` });
+  });
+
+  it("Given an archived owner and a restore list that vanishes after an existence check would pass, When its reach is checked, Then it is unknown", async () => {
+    // Given: every path check says it exists, but the list is gone by the time it is read
+    const reach = ownerReach(seen("archived"), restoreList, { pathExists: () => true });
+    // When
+    const result = await reach(AGENT);
+    // Then
+    expect(result).toEqual({ reachable: "unknown", reason: `restore list ${restoreList} is missing` });
+  });
+
+  it("Given an archived owner whose latest restore row is truncated after an older resumed row, When its reach is checked, Then it is unknown", async () => {
+    // Given
+    rows({ agentId: AGENT, event: "resumed", cwd: dir });
+    appendFileSync(restoreList, `{"agentId":"${AGENT}","event":"pau`);
+    const reach = ownerReach(seen("archived"), restoreList);
+    // When
+    const result = await reach(AGENT);
+    // Then
+    expect(result).toEqual({ reachable: "unknown", reason: `restore list ${restoreList} ends in a line that is not a row` });
+  });
+
+  it("Given an undecodable restore row naming the owner before another agent's row, When its reach is checked, Then it is unknown", async () => {
+    // Given
+    rows({ agentId: AGENT, event: "resumed", cwd: dir });
+    appendFileSync(restoreList, `{"agentId":"${AGENT}","event":"pau\n${JSON.stringify({ agentId: "agent-2", event: "paused", cwd: dir })}\n`);
+    const reach = ownerReach(seen("archived"), restoreList);
+    // When
+    const result = await reach(AGENT);
+    // Then
+    expect(result).toEqual({ reachable: "unknown", reason: `restore list ${restoreList} line 2 names ${AGENT} but is not a row` });
   });
 
   it("Given an owner archived 1 minute ago with no restore row, When its reach is checked, Then it is unknown", async () => {
@@ -286,6 +318,50 @@ describe("sweepUnreachable", () => {
     expect(store.get(WS, "A1")?.status).toBe("in_progress");
   });
 
+  it("Given a held answer whose owner becomes reachable before the drop runs, When the sweep runs, Then the answer and its record are kept", async () => {
+    // Given: the first lookup (choosing candidates) says unreachable; the recheck inside the drop says reachable
+    await heldDoneAsk();
+    const answers: Reach[] = [{ reachable: false, reason: "archived with no restore row" }, { reachable: true }];
+    // When
+    const result = await service.sweepUnreachable(async () => answers.shift() ?? { reachable: true });
+    // Then
+    expect(result).toEqual({ closed: [], cleared: [] });
+    expect(outbox.held(AGENT)).toHaveLength(1);
+    expect(store.get(WS, "A1")?.undelivered?.messages).toHaveLength(1);
+    expect(log.filter((entry) => entry.verb === "clear_undelivered")).toEqual([]);
+  });
+
+  it("Given the act log throws, When the sweep would drop a held answer, Then the answer and its undelivered record are kept", async () => {
+    // Given
+    await heldDoneAsk();
+    const failing = new AsksService(store, outbox, async () => WS, (entry) => {
+      if (entry.verb === "clear_undelivered") throw new Error("disk full");
+    }, () => {}, async () => "gone");
+    // When
+    const result = await failing.sweepUnreachable(reach());
+    // Then
+    expect(result).toEqual({ closed: [], cleared: [] });
+    expect(outbox.held(AGENT)).toHaveLength(1);
+    expect(store.get(WS, "A1")?.undelivered?.messages).toHaveLength(1);
+  });
+
+  it("Given a competing flush delivers the held answer before the drop runs, When the sweep runs, Then nothing is counted as dropped", async () => {
+    // Given: while the sweep looks the owner up, the owner comes back and a flush for it is queued
+    await heldDoneAsk();
+    const racing = async (): Promise<Reach> => {
+      courier.states.set(AGENT, "idle");
+      void outbox.flush(AGENT);
+      return { reachable: false, reason: "archived with no restore row" };
+    };
+    // When
+    const result = await service.sweepUnreachable(racing);
+    // Then
+    expect(courier.sent).toEqual([AGENT]);
+    expect(result).toEqual({ closed: [], cleared: [] });
+    expect(log.filter((entry) => entry.verb === "clear_undelivered")).toEqual([]);
+    expect(store.get(WS, "A1")?.undelivered).toBeUndefined();
+  });
+
   it("Given the Paseo lookup throws, When the sweep runs, Then nothing changes", async () => {
     // Given
     await heldDoneAsk();
@@ -302,5 +378,29 @@ describe("sweepUnreachable", () => {
     expect(store.list()).toEqual(before);
     expect(outbox.held(AGENT)).toHaveLength(1);
     expect(log).toHaveLength(logged);
+  });
+});
+
+describe("timerTick", () => {
+  it("Given a pending answer whose owner is running, When the timer ticks across two sweep periods, Then the sweep runs in each period", async () => {
+    // Given
+    const dir = mkdtempSync(join(tmpdir(), "asks-tick-"));
+    const courier = new FakeCourier();
+    courier.states.set(AGENT, "running");
+    const outbox = new Outbox(dir, courier);
+    outbox.enqueue({ agentId: AGENT, workspaceId: WS, askId: "A1", text: "eu-central" });
+    let clock = 0;
+    let sweeps = 0;
+    const tick = timerTick({ outbox, sweep: async () => void sweeps++, sweepEveryMs: 600_000, now: () => clock });
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+    // When
+    tick();
+    await settle();
+    clock = 600_000;
+    tick();
+    await settle();
+    // Then
+    expect(sweeps).toBe(2);
+    expect(outbox.pending(AGENT)).toHaveLength(1);
   });
 });

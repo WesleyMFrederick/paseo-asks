@@ -24,6 +24,7 @@ An ask stays listed only while its owner can still hear an answer. A closed ask'
 | Archived, latest restore row's `cwd` missing (`ResumeCwdMissingError` on resume) | no |
 | No Paseo record | no |
 | Lookup failed | unknown: nothing is done |
+| Restore list missing, unreadable, or torn (last line or a line naming the owner is not a row) | unknown: nothing is done |
 
 With no `wake.json` (no restore list) the sweep is off: without the governor no archived owner is wakeable, and a machine without it should not lose asks.
 
@@ -31,7 +32,7 @@ With no `wake.json` (no restore list) the sweep is off: without the governor no 
 
 Skills read: `cc-workflows-plugin/.agents/skills/codebase-design/SKILL.md` and `DESIGN-IT-TWICE.md`.
 
-**A. Sweep beside the outbox (chosen).** A small `ownerReach(agentId)` module (Paseo lookup plus the restore list) and one `AsksService.sweepUnreachable(reach)` entry point that closes open asks through the existing `close()` and clears held answers on closed asks through a new `Outbox.discard(ids)`. Runs on the 20 s timer, at most every 10 minutes, first run as soon as the daemon session exists.
+**A. Sweep beside the outbox (chosen).** A small `ownerReach(agentId)` module (Paseo lookup plus the restore list) and one `AsksService.sweepUnreachable(reach)` entry point that closes open asks through the existing `close()` and clears held answers on closed asks through a new `Outbox.discard(ids)`. Runs on the 20 s timer, at most every 10 minutes, first run as soon as the daemon session exists; a busy outbox does not hold it back. A drop is decided inside the serialized `discard` step: the target is looked up again there, and the act-log line and the `undelivered` write come before the outbox entries go.
 - Depth: one entry point; the rule lives in one module, testable with a fake lookup and a temp restore list.
 - Locality: delivery code is untouched; the sweep is the only writer that drops held answers.
 - Seam: `reach` is injected, so tests and the plugin pass different adapters (two real adapters: the Paseo one and the test fake).

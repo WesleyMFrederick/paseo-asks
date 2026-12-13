@@ -16,6 +16,7 @@ import { ownerReach, type PaseoPresence } from "./server/reachability";
 import { undeliveredHooks } from "./server/undelivered";
 import { governorVerified, governorWaker, loadWakeConfig, WakeConfigError, type WakeConfig } from "./server/wake";
 import { RunStatus, type FlipLogEntry } from "./server/run-status";
+import { timerTick } from "./server/timer-tick";
 import { AskStore } from "./server/store";
 import { AsksService, INSTRUCTIONS, TOOLS, type OwnerState } from "./server/service";
 import { PrWatcher } from "./server/watcher";
@@ -97,8 +98,19 @@ export default function contribute(server: PluginServerContext) {
       }, wakeConfig.restoreList)
     : null;
   if (!reach) console.error("[asks] no wake.json; the reachability sweep is off, so asks of unreachable owners stay listed");
-  let sweeping = false;
-  let lastSweep = Number.NEGATIVE_INFINITY;
+  const tick = timerTick({
+    outbox,
+    sweep: reach
+      ? () =>
+          service
+            .sweepUnreachable(reach)
+            .then(({ closed, cleared }) => {
+              if (closed.length + cleared.length) console.log(`[asks] reachability sweep closed ${closed.length}, cleared ${cleared.length}`);
+            })
+            .catch((error) => console.error("[asks] reachability sweep failed", error))
+      : null,
+    sweepEveryMs: SWEEP_EVERY_MS,
+  });
   const lastOutputs = new LastOutputs(dir);
   const gh = findGh();
   if (!gh) console.error("[asks] gh not found; PR asks will show no live status");
@@ -193,30 +205,15 @@ export default function contribute(server: PluginServerContext) {
     "/close": async (input) => service.close(CloseInputSchema.parse(input)),
   });
   const timer = setInterval(() => {
-    // A tick during a running flush (a slow resume) is skipped, not queued behind it.
-    if (paseo && !outbox.busy() && outbox.pending().length) void outbox.flush();
+    if (!paseo) return;
+    tick();
     // RunStatus has no "archived": an archived owner is not running, which is all reconcile needs.
-    if (paseo) {
-      runStatus
-        .reconcile(async (agentId) => {
-          const state = await courier.state(agentId);
-          return state === "archived" ? "gone" : state;
-        })
-        .catch((error) => console.error("[asks] status reconcile failed", error));
-    }
-    if (paseo && reach && !outbox.busy() && !sweeping && Date.now() - lastSweep >= SWEEP_EVERY_MS) {
-      sweeping = true;
-      lastSweep = Date.now();
-      service
-        .sweepUnreachable(reach)
-        .then(({ closed, cleared }) => {
-          if (closed.length + cleared.length) console.log(`[asks] reachability sweep closed ${closed.length}, cleared ${cleared.length}`);
-        })
-        .catch((error) => console.error("[asks] reachability sweep failed", error))
-        .finally(() => {
-          sweeping = false;
-        });
-    }
+    runStatus
+      .reconcile(async (agentId) => {
+        const state = await courier.state(agentId);
+        return state === "archived" ? "gone" : state;
+      })
+      .catch((error) => console.error("[asks] status reconcile failed", error));
   }, FLUSH_EVERY_MS);
 
   const prTimer = setInterval(() => void watcher?.refresh(), PR_EVERY_MS);

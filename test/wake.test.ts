@@ -35,6 +35,17 @@ describe("governorWaker", () => {
     expect(calls).toEqual([{ command: ["bun", "run", "agent-governor", "resume", AGENT, "--apply"], options: { cwd: "/repo", timeoutMs: 60000 } }]);
   });
 
+  it("Given the owner's latest restore row is seeded, When it is woken, Then the resume command runs and a zero exit means woken", async () => {
+    // Given
+    rows({ agentId: AGENT, event: "resumed" }, { agentId: AGENT, event: "seeded" });
+    const wake = governorWaker(config, runner({ code: 0, stdout: "", stderr: "" }));
+    // When
+    const result = await wake(AGENT);
+    // Then
+    expect(result).toEqual({ kind: "woken" });
+    expect(calls.map((call) => call.command)).toEqual([["bun", "run", "agent-governor", "resume", AGENT, "--apply"]]);
+  });
+
   it("Given the owner was paused and later resumed, When it is woken, Then it is not paused and no command runs", async () => {
     // Given
     rows({ agentId: AGENT, event: "paused" }, { agentId: AGENT, event: "resumed" }, { agentId: "agent-2", event: "paused" });
