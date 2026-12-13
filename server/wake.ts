@@ -97,11 +97,11 @@ export interface WellFormedRow {
 /** {@link readLatestRow}: the agent's latest row, no row, or `unknown` when the list cannot be trusted. */
 export type RestoreRead = { kind: "row"; row: WellFormedRow } | { kind: "none" } | { kind: "unknown"; reason: string };
 
-/** The agent id a line decodes to, if it is a JSON object with a string `agentId`. */
+/** The agent id a line decodes to, if it is a JSON object with a non-blank string `agentId` (a blank one names no agent). */
 function decodedAgentId(line: string): string | undefined {
   try {
     const row: unknown = JSON.parse(line);
-    return typeof row === "object" && row !== null && !Array.isArray(row) && "agentId" in row && typeof row.agentId === "string" ? row.agentId : undefined;
+    return typeof row === "object" && row !== null && !Array.isArray(row) && "agentId" in row && typeof row.agentId === "string" && row.agentId.trim() ? row.agentId : undefined;
   } catch {
     return undefined;
   }

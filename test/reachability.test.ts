@@ -206,6 +206,16 @@ describe("ownerReach", () => {
     expect(result).toEqual({ reachable: "unknown", reason: `restore list ${restoreList} line 2 is not a row and names no agent` });
   });
 
+  it("Given a malformed row with a blank agent id in the middle of the restore list, When an owner it may name is checked, Then it is unknown", async () => {
+    // Given
+    rows({ agentId: AGENT, event: "resumed", cwd: dir }, { agentId: " ", event: "paused", cwd: dir }, { agentId: "agent-2", event: "paused", cwd: dir });
+    const reach = ownerReach(seen("archived"), restoreList);
+    // When
+    const result = await reach(AGENT);
+    // Then
+    expect(result).toEqual({ reachable: "unknown", reason: `restore list ${restoreList} line 2 is not a row and names no agent` });
+  });
+
   it("Given an archived owner whose paused row names a path under a regular file, When its reach is checked, Then it is unreachable", async () => {
     // Given
     const file = join(dir, "was-a-folder");
