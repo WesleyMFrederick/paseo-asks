@@ -260,7 +260,7 @@ describe("sweepUnreachable", () => {
     // When
     const result = await service.sweepUnreachable(reach());
     // Then
-    expect(result).toEqual({ closed: [], abandoned: [`${WS}/A1`] });
+    expect(result).toEqual({ closed: [], abandoned: [`${WS}/A1`], relisted: [] });
     const ask = store.get(WS, "A1")!;
     expect(ask.undelivered?.messages).toHaveLength(1);
     expect(ask.undelivered?.abandoned?.reason).toBe(`owner ${AGENT} can never be woken: archived with no restore row`);
@@ -304,6 +304,59 @@ describe("sweepUnreachable", () => {
     expect(awaitingDelivery(ask)).toBe(true);
   });
 
+  it("Given an abandoned ask whose owner is resumed by hand, When the sweep runs again, Then the mark is gone, the ask is listed with its not-delivered badge and the relist is logged", async () => {
+    // Given
+    await heldDoneAsk();
+    await service.sweepUnreachable(reach());
+    expect(stillListed(store.get(WS, "A1")!)).toBe(false);
+    presence = async () => presenceOf("live");
+    // When
+    const result = await service.sweepUnreachable(reach());
+    // Then
+    expect(result).toEqual({ closed: [], abandoned: [], relisted: [`${WS}/A1`] });
+    const ask = store.get(WS, "A1")!;
+    expect(ask.undelivered?.messages).toHaveLength(1);
+    expect(ask.undelivered?.abandoned).toBeUndefined();
+    expect(stillListed(ask)).toBe(true);
+    expect(awaitingDelivery(ask)).toBe(true);
+    expect(log.filter((entry) => entry.verb === "relist_undelivered")).toEqual([
+      expect.objectContaining({ workspaceId: WS, id: "A1", by: "asks-reachability-sweep", reason: `owner ${AGENT} can be reached again`, after: "done", relisted: 1 }),
+    ]);
+  });
+
+  it("Given an abandoned ask whose owner lookup fails, When the sweep runs again, Then it stays abandoned and nothing is logged", async () => {
+    // Given
+    await heldDoneAsk();
+    await service.sweepUnreachable(reach());
+    presence = async () => {
+      throw new Error("No daemon session yet");
+    };
+    const logged = log.length;
+    // When
+    const result = await service.sweepUnreachable(reach());
+    // Then
+    expect(result).toEqual({ closed: [], abandoned: [], relisted: [] });
+    expect(store.get(WS, "A1")?.undelivered?.abandoned).toBeDefined();
+    expect(log).toHaveLength(logged);
+  });
+
+  it("Given an abandoned ask, When it is reopened while its held answer is re-held, Then the reopened ask keeps no mark", async () => {
+    // Given: the re-hold reads the ask before the queued reopen is written
+    await heldDoneAsk();
+    await service.sweepUnreachable(reach());
+    const message = store.get(WS, "A1")!.undelivered!.messages[0]!;
+    const delivery = { id: message.id, agentId: AGENT, workspaceId: WS, askId: "A1", text: message.text, createdAt: "", state: "held" as const, attempts: 0 };
+    // When
+    const reopen = store.update(WS, "A1", { status: "open" });
+    await undeliveredHooks(store).held!([delivery], { reason: "agent is gone", orphaned: false });
+    await reopen;
+    // Then
+    const ask = store.get(WS, "A1")!;
+    expect(ask.status).toBe("open");
+    expect(ask.undelivered?.abandoned).toBeUndefined();
+    expect(awaitingDelivery(ask)).toBe(true);
+  });
+
   it("Given an abandoned ask, When it is reopened, Then the mark is gone and its held answer shows again", async () => {
     // Given
     await heldDoneAsk();
@@ -329,7 +382,7 @@ describe("sweepUnreachable", () => {
     // When
     const result = await service.sweepUnreachable(reopening);
     // Then
-    expect(result).toEqual({ closed: [], abandoned: [] });
+    expect(result).toEqual({ closed: [], abandoned: [], relisted: [] });
     const ask = store.get(WS, "A1")!;
     expect(ask.status).toBe("open");
     expect(ask.undelivered?.abandoned).toBeUndefined();
@@ -343,7 +396,7 @@ describe("sweepUnreachable", () => {
     // When
     const result = await service.sweepUnreachable(async () => answers.shift() ?? { reachable: true });
     // Then
-    expect(result).toEqual({ closed: [], abandoned: [] });
+    expect(result).toEqual({ closed: [], abandoned: [], relisted: [] });
     expect(awaitingDelivery(store.get(WS, "A1")!)).toBe(true);
     expect(marks()).toEqual([]);
   });
@@ -358,7 +411,7 @@ describe("sweepUnreachable", () => {
     // When
     const result = await service.sweepUnreachable(reach());
     // Then
-    expect(result).toEqual({ closed: [], abandoned: [] });
+    expect(result).toEqual({ closed: [], abandoned: [], relisted: [] });
     expect(awaitingDelivery(store.get(WS, "A1")!)).toBe(true);
     expect(marks()).toEqual([]);
   });
@@ -371,7 +424,7 @@ describe("sweepUnreachable", () => {
     // When
     const result = await service.sweepUnreachable(reach());
     // Then
-    expect(result).toEqual({ closed: [`${WS}/A1`], abandoned: [] });
+    expect(result).toEqual({ closed: [`${WS}/A1`], abandoned: [], relisted: [] });
     const ask = store.get(WS, "A1")!;
     expect(ask.status).toBe("done");
     expect(ask.outcome?.note).toBe(
@@ -392,7 +445,7 @@ describe("sweepUnreachable", () => {
     // When
     const result = await service.sweepUnreachable(reach());
     // Then
-    expect(result).toEqual({ closed: [], abandoned: [] });
+    expect(result).toEqual({ closed: [], abandoned: [], relisted: [] });
     expect(store.list()).toEqual(before);
     expect(store.get(WS, "A2")?.undelivered?.messages).toHaveLength(1);
     expect(outbox.held(AGENT)).toHaveLength(1);
@@ -404,7 +457,7 @@ describe("sweepUnreachable", () => {
     // When
     const result = await service.sweepUnreachable(reach());
     // Then
-    expect(result).toEqual({ closed: [], abandoned: [] });
+    expect(result).toEqual({ closed: [], abandoned: [], relisted: [] });
     expect(store.get(WS, "A1")?.status).toBe("in_progress");
   });
 
@@ -416,7 +469,7 @@ describe("sweepUnreachable", () => {
     // When
     const result = await service.sweepUnreachable(reach());
     // Then
-    expect(result).toEqual({ closed: [], abandoned: [] });
+    expect(result).toEqual({ closed: [], abandoned: [], relisted: [] });
     expect(store.get(WS, "A1")?.status).toBe("in_progress");
   });
 
@@ -429,7 +482,7 @@ describe("sweepUnreachable", () => {
     // When
     const result = await service.sweepUnreachable(reach());
     // Then
-    expect(result).toEqual({ closed: [], abandoned: [] });
+    expect(result).toEqual({ closed: [], abandoned: [], relisted: [] });
     expect(store.get(WS, "A1")?.status).toBe("in_progress");
   });
 
@@ -442,7 +495,7 @@ describe("sweepUnreachable", () => {
     // When
     const result = await failing.sweepUnreachable(reach());
     // Then
-    expect(result).toEqual({ closed: [], abandoned: [`${WS}/A1`] });
+    expect(result).toEqual({ closed: [], abandoned: [`${WS}/A1`], relisted: [] });
     expect(new AskStore(dir).get(WS, "A1")?.undelivered?.abandoned).toBeDefined();
   });
 
@@ -453,7 +506,7 @@ describe("sweepUnreachable", () => {
     // When
     const result = await service.sweepUnreachable(reach());
     // Then
-    expect(result).toEqual({ closed: [], abandoned: [] });
+    expect(result).toEqual({ closed: [], abandoned: [], relisted: [] });
     expect(awaitingDelivery(store.get(WS, "A1")!)).toBe(true);
     expect(marks()).toEqual([]);
   });
@@ -469,7 +522,7 @@ describe("sweepUnreachable", () => {
     // When
     const result = await pausing.sweepUnreachable(reach());
     // Then
-    expect(result).toEqual({ closed: [], abandoned: [] });
+    expect(result).toEqual({ closed: [], abandoned: [], relisted: [] });
     expect(store.get(WS, "A1")?.status).toBe("in_progress");
     expect(log).toContainEqual(expect.objectContaining({ verb: "close", id: "A1", error: expect.stringContaining("AskOwnerReachableError") }));
   });
@@ -481,7 +534,7 @@ describe("sweepUnreachable", () => {
     // When
     const result = await service.sweepUnreachable(reach());
     // Then
-    expect(result).toEqual({ closed: [], abandoned: [] });
+    expect(result).toEqual({ closed: [], abandoned: [], relisted: [] });
     expect(new AskStore(dir).get(WS, "A1")?.undelivered?.abandoned).toBeUndefined();
     expect(marks()).toEqual([expect.objectContaining({ error: expect.any(String) })]);
     expect(marks()[0]?.abandoned).toBeUndefined();
@@ -499,7 +552,7 @@ describe("sweepUnreachable", () => {
     // When
     const result = await service.sweepUnreachable(reach());
     // Then
-    expect(result).toEqual({ closed: [], abandoned: [] });
+    expect(result).toEqual({ closed: [], abandoned: [], relisted: [] });
     expect(store.list()).toEqual(before);
     expect(outbox.held(AGENT)).toHaveLength(1);
     expect(log).toHaveLength(logged);

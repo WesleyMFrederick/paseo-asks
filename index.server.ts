@@ -104,8 +104,8 @@ export default function contribute(server: PluginServerContext) {
       ? () =>
           service
             .sweepUnreachable(reach)
-            .then(({ closed, abandoned }) => {
-              if (closed.length + abandoned.length) console.log(`[asks] reachability sweep closed ${closed.length}, marked ${abandoned.length} abandoned`);
+            .then(({ closed, abandoned, relisted }) => {
+              if (closed.length + abandoned.length + relisted.length) console.log(`[asks] reachability sweep closed ${closed.length}, marked ${abandoned.length} abandoned, relisted ${relisted.length}`);
             })
             .catch((error) => console.error("[asks] reachability sweep failed", error))
       : null,

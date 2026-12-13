@@ -58,12 +58,14 @@ export class AskStore {
   /**
    * `touch: false` for bookkeeping (a PR snapshot, a relay) that should not count as the ask changing. `inLock` runs
    * under the workspace lock, after the change is decided and before the file is written: a throw aborts the write.
+   * A function patch is computed under the lock from the ask as it is at write time, for a change that depends on it.
    */
-  update(workspaceId: string, id: string, patch: AskPatch, { touch = true, inLock }: { touch?: boolean; inLock?: (current: Ask, next: Ask) => void } = {}): Promise<Ask> {
+  update(workspaceId: string, id: string, patchOf: AskPatch | ((current: Ask) => AskPatch), { touch = true, inLock }: { touch?: boolean; inLock?: (current: Ask, next: Ask) => void } = {}): Promise<Ask> {
     return this.mutate(workspaceId, (file) => {
       const index = file.asks.findIndex((ask) => ask.id === id);
       if (index < 0) throw new Error(`No ask ${id} in this workspace`);
       const current = file.asks[index]!;
+      const patch = typeof patchOf === "function" ? patchOf(current) : patchOf;
       const next: Ask = {
         ...current,
         ...patch,
