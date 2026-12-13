@@ -3,7 +3,7 @@ import { z } from "zod";
 import { ACTION_KINDS, ASK_KINDS, ASK_STATUSES, OPEN_STATUSES, type Ask, type CloseInputSchema, type ReassignInputSchema, type RelayInputSchema } from "../shared/asks";
 import { REFRESH } from "./nudge";
 import type { Delivery as OutboxDelivery, Outbox } from "./outbox";
-import type { Reach } from "./reachability";
+import type { Reach, ReachAll } from "./reachability";
 import type { FlipLogEntry } from "./run-status";
 import type { AskStore, NewAsk } from "./store";
 
@@ -458,13 +458,14 @@ export class AsksService {
    * flag, its held answers untouched: a handed-off ask relisted by its former owner keeps the flag until then. Then each
    * closed ask whose held answers all target unreachable owners has its `undelivered` record marked `abandoned`, so it
    * leaves the list. Nothing is deleted: the record and the outbox entries stay, so an owner that comes back still gets them. An
-   * `unknown` reach changes nothing. Each agent is looked up once per sweep to pick asks to mark; per-ask failures are
-   * logged and skipped.
-   * Contract: with `ownerReach` (reachability.ts), a restore list whose last line is malformed makes every lookup, cached or fresh,
-   * `unknown` (gone and live owners too), so that sweep closes, marks, relists and clears nothing and logs no line.
-   * Contract: every target is looked up again (uncached) right before a mark or relist, and the current owner right
-   * before an `orphaned` clear; a mark needs every target unreachable, a relist one target reachable, a clear the
-   * current owner reachable (`unknown` never counts). Inside the store lock the write happens only
+   * `unknown` reach changes nothing. Each agent is looked up once per sweep to pick asks to close, mark or clear;
+   * per-ask failures are logged and skipped.
+   * Contract: each write decision (a close's last check, a mark, a relist, an `orphaned` clear) makes one fresh,
+   * uncached `reach` call for all of its targets, so with `ownerReach` (reachability.ts) they are judged against one
+   * read of the restore list; a list that is missing, unreadable or has any line the governor's schema rejects makes
+   * that whole call `unknown` (gone and live owners too), so nothing is written and no line is logged. A mark needs
+   * every target unreachable, a relist one target reachable, a clear the current owner reachable (`unknown` never
+   * counts); a `reach` that throws counts as `unknown` for every target of the call. Inside the store lock the write happens only
    * if the ask is still closed and its record is exactly the one judged; otherwise it is skipped with no log line. One
    * `clear_undelivered` line (`abandoned`) or `relist_undelivered` line (`relisted`), with the record's message count,
    * or `clear_orphaned` line is written after the write is on disk; a failed log line is only reported on stderr, since
@@ -472,16 +473,17 @@ export class AsksService {
    * Returns the `workspaceId/id` of every ask closed, marked abandoned or relisted.
    */
   async sweepUnreachable(
-    reach: (agentId: string) => Promise<Reach>,
+    reach: ReachAll,
     by = "asks-reachability-sweep",
   ): Promise<{ closed: string[]; abandoned: string[]; relisted: string[] }> {
-    const lookUp = (agentId: string): Promise<Reach> =>
-      reach(agentId).catch((error): Reach => ({ reachable: "unknown", reason: error instanceof Error ? error.message : String(error) }));
+    const lookUp = (agentIds: readonly string[]): Promise<Reach[]> =>
+      reach(agentIds).catch((error) => agentIds.map((): Reach => ({ reachable: "unknown", reason: error instanceof Error ? error.message : String(error) })));
+    const lookUpOne = async (agentId: string): Promise<Reach> => (await lookUp([agentId]))[0]!;
     const looked = new Map<string, Promise<Reach>>();
     const reachOf = (agentId: string): Promise<Reach> => {
       const known = looked.get(agentId);
       if (known) return known;
-      const next = lookUp(agentId);
+      const next = lookUpOne(agentId);
       looked.set(agentId, next);
       return next;
     };
@@ -492,7 +494,7 @@ export class AsksService {
       if (owner.reachable !== false) continue;
       const reason = `Owner ${ask.ownerAgentId} can never hear an answer (${owner.reason}); closed by the reachability sweep. Re-raise or queue the work if it is still wanted.`;
       try {
-        await this.close({ workspaceId: ask.workspaceId, id: ask.id, reason, by }, { recheck: lookUp });
+        await this.close({ workspaceId: ask.workspaceId, id: ask.id, reason, by }, { recheck: lookUpOne });
         closed.push(`${ask.workspaceId}/${ask.id}`);
       } catch {
         // close() logged the refusal (a live or now reachable owner, or the ask closed or moved meanwhile).
@@ -536,8 +538,8 @@ export class AsksService {
     const relisted: string[] = [];
     for (const ask of this.store.list().filter((ask) => !OPEN_STATUSES.includes(ask.status) && ask.undelivered?.abandoned)) {
       const targets = targetsOf(ask);
-      // Looked up fresh, never from this sweep's picks: only a confirmed reachable target relists the ask.
-      const fresh = await Promise.all(targets.map(lookUp));
+      // Looked up fresh, never from this sweep's picks, in one call: only a confirmed reachable target relists the ask.
+      const fresh = await lookUp(targets);
       const back = targets.filter((_, index) => fresh[index]!.reachable === true);
       if (!back.length) continue;
       const { abandoned: _mark, ...kept } = ask.undelivered!;
@@ -551,7 +553,7 @@ export class AsksService {
     for (const ask of this.store.list().filter((ask) => !OPEN_STATUSES.includes(ask.status) && ask.orphaned && ask.undelivered && !ask.undelivered.abandoned)) {
       if ((await reachOf(ask.ownerAgentId)).reachable !== true) continue;
       // Looked up again, uncached: a relist or a failed newer lookup must not be overruled by this sweep's earlier pick.
-      if ((await lookUp(ask.ownerAgentId)).reachable !== true) continue;
+      if ((await lookUpOne(ask.ownerAgentId)).reachable !== true) continue;
       await rewrite(ask, { orphaned: undefined }, "clear_orphaned", `owner ${ask.ownerAgentId} can be reached again`);
     }
 
@@ -560,8 +562,8 @@ export class AsksService {
       const targets = targetsOf(ask);
       const picked = await Promise.all(targets.map(reachOf));
       if (picked.some((target) => target.reachable !== false)) continue;
-      // Looked up again, uncached, right before the mark: a pause may have written a usable row since the pick.
-      const fresh = await Promise.all(targets.map(lookUp));
+      // Looked up again, uncached and in one call, right before the mark: a pause may have written a usable row since the pick.
+      const fresh = await lookUp(targets);
       const reasons = fresh.flatMap((target, index) => (target.reachable === false ? [`owner ${targets[index]} can never be woken: ${target.reason}`] : []));
       if (reasons.length !== targets.length) continue;
       const reason = reasons.join("; ");

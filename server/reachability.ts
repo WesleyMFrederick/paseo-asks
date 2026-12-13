@@ -1,5 +1,6 @@
 import { statSync } from "node:fs";
-import { readLatestRow, tornTail } from "./wake";
+import { readRestoreList } from "./restore-list";
+import type { GovernorRow } from "./restore-list";
 
 /** Whether an ask's owner can still hear an answer. `unknown`: a lookup failed, so nothing may be done about it. */
 export type Reach = { reachable: true } | { reachable: false; reason: string } | { reachable: "unknown"; reason: string };
@@ -16,18 +17,9 @@ export const ARCHIVE_GRACE_MS = 30 * 60_000;
 /** Test seams for {@link ownerReach}; defaults are the real clock, the real directory check and {@link ARCHIVE_GRACE_MS}. */
 export type OwnerReachOptions = { graceMs?: number; now?: () => number; isDirectory?: (path: string) => boolean };
 
-/**
- * Decides reachability from the owner's Paseo record and its latest restore-list row (see the design's reachability
- * table). An archived owner is reachable only when its latest row is `paused` or `seeded` and that row's `cwd` is still
- * a directory (the resume command refuses anything else). A failed Paseo lookup or a missing, unreadable or torn restore list ({@link readLatestRow}) is `unknown`, never unreachable.
- * Contract: an owner archived less than `graceMs` ago, or with a missing or unparsable archive time, is `unknown`.
- * Contract: a malformed row (no trimmed non-empty agent id or `cwd`, or an event the governor does not write; see
- * {@link readLatestRow}), as the owner's latest row or as the list's last line whoever it names, is `unknown`:
- * only a well-formed row naming a path that is not a directory proves the worktree is gone.
- * Contract: while the list's last line is not a well-formed row ({@link tornTail}), every owner is `unknown`, a gone
- * or live one too: the list is checked before any definitive answer, so no lookup of a sweep can close, mark, relist or
- * clear while a write may be in progress.
- */
+/** Looks up several owners against one read of the restore list; answers in the order asked. */
+export type ReachAll = (agentIds: readonly string[]) => Promise<Reach[]>;
+
 /** Contract: a missing path, or one under a regular file (`ENOTDIR`), is not a directory; any other stat error throws (unknown). */
 function directoryAt(path: string): boolean {
   try {
@@ -38,21 +30,23 @@ function directoryAt(path: string): boolean {
   }
 }
 
+/**
+ * Decides reachability from each owner's Paseo record and its latest restore-list row (see the design's reachability
+ * table). An archived owner is reachable only when its latest row is `paused` or `seeded` and that row's `cwd` is still
+ * a directory (the resume command refuses anything else). A failed Paseo lookup is `unknown`, never unreachable.
+ * Contract: one call looks up every owner's Paseo record first, then reads the restore list once ({@link readRestoreList})
+ * and judges all of them against that one snapshot, so an append between two owners' lookups cannot split a decision.
+ * Contract: a missing or unreadable list, or one with any line the governor's schema rejects, makes every owner of the
+ * call `unknown` (gone and live ones too), with the list's reason: nothing is closed, marked, relisted or cleared.
+ * Contract: an owner archived less than `graceMs` ago, or with a missing or unparsable archive time, is `unknown`.
+ */
 export function ownerReach(
   presence: (agentId: string) => Promise<PaseoPresence>,
   restoreList: string,
   { graceMs = ARCHIVE_GRACE_MS, now = () => Date.now(), isDirectory = directoryAt }: OwnerReachOptions = {},
-): (agentId: string) => Promise<Reach> {
-  return async (agentId) => {
-    let seen: PaseoPresence;
-    try {
-      seen = await presence(agentId);
-    } catch (error) {
-      return { reachable: "unknown", reason: `owner lookup failed: ${error instanceof Error ? error.message : String(error)}` };
-    }
-    // A torn last line may be any agent's pause in progress: no answer, gone or live, is trusted until it is whole.
-    const torn = tornTail(restoreList);
-    if (torn !== undefined) return { reachable: "unknown", reason: torn };
+): ReachAll {
+  const judge = (seen: PaseoPresence | Reach, rows: GovernorRow[], agentId: string): Reach => {
+    if ("reachable" in seen) return seen;
     if (seen.state === "gone") return { reachable: false, reason: "no Paseo record" };
     if (seen.state === "live") return { reachable: true };
     // A pause archives first and writes its restore row after; judging inside that window would close a pausing owner's asks.
@@ -66,16 +60,22 @@ export function ownerReach(
       const agoMin = Math.max(0, Math.floor((now() - archivedMs) / 60_000));
       return { reachable: "unknown", reason: `archived ${agoMin} min ago; waiting ${graceMin} min for a restore row` };
     }
-    // One read: a missing list (moved or not yet written) or a torn row proves nothing; reading it as empty or skipping
-    // the torn row would close every archived owner's asks or judge by an older row.
-    const read = readLatestRow(restoreList, agentId);
-    if (read.kind === "unknown") return { reachable: "unknown", reason: read.reason };
-    if (read.kind === "none") return { reachable: false, reason: "archived with no restore row" };
-    const { row } = read;
-    const { event } = row;
+    const row = rows.filter((row) => row.agentId === agentId).at(-1);
+    if (!row) return { reachable: false, reason: "archived with no restore row" };
     // The waker (governorWaker) resumes only an owner whose latest row is paused or seeded.
-    if (event !== "paused" && event !== "seeded") return { reachable: false, reason: `archived; latest restore row is ${event}` };
+    if (row.event !== "paused" && row.event !== "seeded") return { reachable: false, reason: `archived; latest restore row is ${row.event}` };
     if (!isDirectory(row.cwd)) return { reachable: false, reason: `restore row worktree ${row.cwd} is gone or not a directory` };
     return { reachable: true };
+  };
+  return async (agentIds) => {
+    const seen = await Promise.all(
+      agentIds.map((agentId) =>
+        presence(agentId).catch((error): Reach => ({ reachable: "unknown", reason: `owner lookup failed: ${error instanceof Error ? error.message : String(error)}` })),
+      ),
+    );
+    // Read last, once: a list that is missing, unreadable or has any bad line (maybe a pause still being written) proves nothing.
+    const list = readRestoreList(restoreList);
+    if (!list.usable) return agentIds.map((): Reach => ({ reachable: "unknown", reason: list.reason }));
+    return agentIds.map((agentId, index) => judge(seen[index]!, list.rows, agentId));
   };
 }
