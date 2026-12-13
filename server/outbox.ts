@@ -159,31 +159,6 @@ export class Outbox {
     this.save();
   }
 
-  /**
-   * Drops the never-sent (pending or held) messages with these ids, for owners that can never be woken; sent ones and
-   * unknown ids are left alone. Serialized with flushes and reconcile, so a batch is never dropped mid-delivery.
-   * `decide` runs inside that serialized step, before anything is removed, with the entries still droppable (possibly
-   * none), and returns the ids to drop; a throw drops nothing. Resolves to what was removed.
-   */
-  discard(ids: readonly string[], decide?: (droppable: Delivery[]) => Promise<readonly string[]>): Promise<Delivery[]> {
-    const wanted = new Set(ids);
-    const run = this.flushing.then(async () => {
-      const droppable = this.entries.filter((entry) => wanted.has(entry.id) && (entry.state === "pending" || entry.state === "held"));
-      const chosen = decide ? new Set(await decide(droppable)) : wanted;
-      const removed = droppable.filter((entry) => chosen.has(entry.id));
-      if (!removed.length) return removed;
-      this.entries = this.entries.filter((entry) => !removed.includes(entry));
-      for (const entry of removed) this.staged.delete(entry.id);
-      this.save();
-      return removed;
-    });
-    this.flushing = run.then(
-      () => undefined,
-      (error) => console.error("[asks] outbox discard failed", error),
-    );
-    return run;
-  }
-
   /** A flush is running or queued; the timer skips a tick then rather than queue behind a slow wake. */
   busy(): boolean {
     return this.outstanding > 0;

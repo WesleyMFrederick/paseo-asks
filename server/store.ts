@@ -72,6 +72,8 @@ export class AskStore {
         actions: patch.actions ? withIds(patch.actions) : current.actions,
         // A send is over once the ask is open again.
         ...(patch.status === "open" ? { sentAt: undefined } : {}),
+        // A reopened ask's held answers count again: the sweep's abandoned mark is only for closed asks.
+        ...(patch.status && OPEN_STATUSES.includes(patch.status) ? reopened(Object.hasOwn(patch, "undelivered") ? patch.undelivered : current.undelivered) : {}),
         updatedAt: touch ? this.now().toISOString() : current.updatedAt,
       };
       inLock?.(current, next);
@@ -229,4 +231,11 @@ export class AskStore {
 
 function withIds(actions: Omit<Action, "id">[]): Action[] {
   return actions.map((action, index) => ({ ...action, id: `a${index + 1}` }));
+}
+
+/** The undelivered record of an ask being opened, without the sweep's abandoned mark; nothing when there is no mark. */
+function reopened(record: Ask["undelivered"]): Pick<Ask, "undelivered"> | Record<string, never> {
+  if (!record?.abandoned) return {};
+  const { abandoned: _abandoned, ...kept } = record;
+  return { undelivered: kept };
 }

@@ -378,7 +378,7 @@ describe("asks", () => {
       expect(store.get(WS, "A1")?.undelivered).toBeUndefined();
     });
 
-    it("Given open, closed and closed-but-undelivered asks, When the open list is built, Then it keeps the open ones and the undelivered closed one", () => {
+    it("Given open, closed, closed-but-undelivered and abandoned asks, When the open list is built, Then it keeps the open ones and the undelivered closed one", () => {
       // Given
       const undelivered = { at: "", reason: "agent is gone", messages: [{ id: "m1", text: "x" }] };
       // When / Then
@@ -386,6 +386,7 @@ describe("asks", () => {
       expect(stillListed({ status: "in_progress" })).toBe(true);
       expect(stillListed({ status: "done" })).toBe(false);
       expect(stillListed({ status: "dropped", undelivered })).toBe(true);
+      expect(stillListed({ status: "done", undelivered: { ...undelivered, abandoned: { at: "", reason: "owner can never be woken" } } })).toBe(false);
     });
 
     describe("delivery contract: at least once, never lost silently", () => {

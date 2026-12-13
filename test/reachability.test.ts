@@ -1,4 +1,4 @@
-import { appendFileSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
@@ -8,7 +8,7 @@ import { timerTick } from "../server/timer-tick";
 import { AsksService, type ActLogEntry, type AdminLogEntry } from "../server/service";
 import { AskStore } from "../server/store";
 import { undeliveredHooks } from "../server/undelivered";
-import { stillListed } from "../shared/asks";
+import { awaitingDelivery, stillListed } from "../shared/asks";
 
 const WS = "wks_1";
 const AGENT = "agent-1";
@@ -86,7 +86,6 @@ describe("ownerReach", () => {
     ["a paused row with no cwd", { event: "paused" }, `latest restore row for ${AGENT} (paused) names no worktree`],
     ["a paused row with a blank cwd", { event: "paused", cwd: " " }, `latest restore row for ${AGENT} (paused) names no worktree`],
     ["a seeded row whose cwd is not a string", { event: "seeded", cwd: 42 }, `latest restore row for ${AGENT} (seeded) names no worktree`],
-    ["a row with no event", { cwd: "/no/such/worktree" }, `latest restore row for ${AGENT} has no event`],
   ])("Given an archived owner whose latest row is %s, When its reach is checked, Then it is unknown", async (_name, fields, reason) => {
     // Given
     rows({ agentId: AGENT, ...fields });
@@ -95,6 +94,21 @@ describe("ownerReach", () => {
     const result = await reach(AGENT);
     // Then
     expect(result).toEqual({ reachable: "unknown", reason });
+  });
+
+  it.each([
+    ["a paused row with no agent id", [{ agentId: AGENT, event: "resumed" }, { event: "paused", cwd: "/no/such/worktree" }]],
+    ["a row whose agent id is blank", [{ agentId: AGENT, event: "resumed" }, { agentId: " ", event: "paused" }]],
+    ["the owner's row with a whitespace event", [{ agentId: AGENT, event: " ", cwd: "/no/such/worktree" }]],
+    ["the owner's row with no event", [{ agentId: AGENT, cwd: "/no/such/worktree" }]],
+  ])("Given an archived owner and a restore list ending in %s, When its reach is checked, Then it is unknown", async (_name, lines) => {
+    // Given
+    rows(...lines);
+    const reach = ownerReach(seen("archived"), restoreList);
+    // When
+    const result = await reach(AGENT);
+    // Then
+    expect(result.reachable).toBe("unknown");
   });
 
   it("Given an archived owner with no restore row, When its reach is checked, Then it is unreachable", async () => {
@@ -232,39 +246,121 @@ describe("sweepUnreachable", () => {
     presence = async () => presenceOf("archived");
   };
 
-  it("Given a done ask whose answer is held for an owner archived with no restore row, When the sweep runs, Then the answer is dropped for good and the ask is no longer listed", async () => {
+  /** Holds one more answer on the closed A1, as a later action would: enqueued, then flushed to the archived owner. */
+  const holdAnother = async (text: string) => {
+    outbox.enqueue({ agentId: AGENT, workspaceId: WS, askId: "A1", text });
+    await outbox.flush(AGENT);
+  };
+  const marks = () => log.filter((entry) => entry.verb === "clear_undelivered") as AdminLogEntry[];
+
+  it("Given a done ask whose answer is held for an owner archived with no restore row, When the sweep runs, Then the record is marked abandoned, the ask leaves the list, and the outbox entry stays on disk", async () => {
     // Given
     await heldDoneAsk();
-    expect(outbox.held(AGENT)).toHaveLength(1);
     expect(stillListed(store.get(WS, "A1")!)).toBe(true);
     // When
     const result = await service.sweepUnreachable(reach());
     // Then
-    expect(result).toEqual({ closed: [], cleared: [`${WS}/A1`] });
-    expect(outbox.held()).toEqual([]);
+    expect(result).toEqual({ closed: [], abandoned: [`${WS}/A1`] });
     const ask = store.get(WS, "A1")!;
-    expect(ask.undelivered).toBeUndefined();
+    expect(ask.undelivered?.messages).toHaveLength(1);
+    expect(ask.undelivered?.abandoned?.reason).toBe(`owner ${AGENT} can never be woken: archived with no restore row`);
     expect(stillListed(ask)).toBe(false);
-    expect(log.at(-1)).toMatchObject({
-      verb: "clear_undelivered",
-      workspaceId: WS,
-      id: "A1",
-      by: "asks-reachability-sweep",
-      reason: `owner ${AGENT} can never be woken: archived with no restore row`,
-      before: "done",
-      after: "done",
-      dropped: 1,
-    });
-    expect(log.filter((entry) => entry.verb === "clear_undelivered").map((entry) => [(entry as AdminLogEntry).dropping, (entry as AdminLogEntry).dropped])).toEqual([
-      [1, undefined],
-      [undefined, 1],
+    expect(awaitingDelivery(ask)).toBe(false);
+    const onDisk = JSON.parse(readFileSync(join(dir, "outbox.json"), "utf8")) as { askId?: string; state: string }[];
+    expect(onDisk.filter((entry) => entry.askId === "A1" && entry.state === "held")).toHaveLength(1);
+    expect(marks()).toEqual([
+      expect.objectContaining({ workspaceId: WS, id: "A1", by: "asks-reachability-sweep", before: "done", after: "done", abandoned: 1 }),
     ]);
 
-    // When: the plugin restarts
+    // When: the plugin restarts and re-holds the same answer
     const revivedStore = new AskStore(dir);
     await new Outbox(dir, courier, undeliveredHooks(revivedStore)).reconcile();
     // Then
-    expect(revivedStore.get(WS, "A1")?.undelivered).toBeUndefined();
+    expect(stillListed(revivedStore.get(WS, "A1")!)).toBe(false);
+  });
+
+  it("Given a done ask holding two answers for an unreachable owner, When the sweep marks it, Then its one log line counts both", async () => {
+    // Given
+    await heldDoneAsk();
+    await holdAnother("one more thing");
+    expect(store.get(WS, "A1")?.undelivered?.messages).toHaveLength(2);
+    // When
+    await service.sweepUnreachable(reach());
+    // Then
+    expect(marks().map((entry) => entry.abandoned)).toEqual([2]);
+  });
+
+  it("Given an abandoned ask, When a new answer to it is held, Then it is listed again with its not-delivered badge", async () => {
+    // Given
+    await heldDoneAsk();
+    await service.sweepUnreachable(reach());
+    expect(stillListed(store.get(WS, "A1")!)).toBe(false);
+    // When
+    await holdAnother("one more thing");
+    // Then
+    const ask = store.get(WS, "A1")!;
+    expect(ask.undelivered?.abandoned).toBeUndefined();
+    expect(stillListed(ask)).toBe(true);
+    expect(awaitingDelivery(ask)).toBe(true);
+  });
+
+  it("Given an abandoned ask, When it is reopened, Then the mark is gone and its held answer shows again", async () => {
+    // Given
+    await heldDoneAsk();
+    await service.sweepUnreachable(reach());
+    // When
+    await store.update(WS, "A1", { status: "open" });
+    // Then
+    const ask = store.get(WS, "A1")!;
+    expect(ask.undelivered?.messages).toHaveLength(1);
+    expect(ask.undelivered?.abandoned).toBeUndefined();
+    expect(awaitingDelivery(ask)).toBe(true);
+  });
+
+  it("Given the ask is reopened while the sweep looks its owner up again, When the sweep runs, Then it is not marked and nothing is logged", async () => {
+    // Given: the pick says unreachable; during the fresh lookup a side chat reopens the ask
+    await heldDoneAsk();
+    const lookups = { count: 0 };
+    const reopening = async (): Promise<Reach> => {
+      lookups.count += 1;
+      if (lookups.count === 2) await store.update(WS, "A1", { status: "open" });
+      return { reachable: false, reason: "archived with no restore row" };
+    };
+    // When
+    const result = await service.sweepUnreachable(reopening);
+    // Then
+    expect(result).toEqual({ closed: [], abandoned: [] });
+    const ask = store.get(WS, "A1")!;
+    expect(ask.status).toBe("open");
+    expect(ask.undelivered?.abandoned).toBeUndefined();
+    expect(marks()).toEqual([]);
+  });
+
+  it("Given a held answer whose owner becomes reachable before the mark is written, When the sweep runs, Then it is not marked and nothing is logged", async () => {
+    // Given: the first lookup (choosing candidates) says unreachable; the fresh lookup right before the write says reachable
+    await heldDoneAsk();
+    const answers: Reach[] = [{ reachable: false, reason: "archived with no restore row" }, { reachable: true }];
+    // When
+    const result = await service.sweepUnreachable(async () => answers.shift() ?? { reachable: true });
+    // Then
+    expect(result).toEqual({ closed: [], abandoned: [] });
+    expect(awaitingDelivery(store.get(WS, "A1")!)).toBe(true);
+    expect(marks()).toEqual([]);
+  });
+
+  it.each([
+    ["a last row with no agent id", [{ event: "paused", cwd: "/no/such/worktree" }]],
+    ["a whitespace event", [{ agentId: AGENT, event: " ", cwd: "/no/such/worktree" }]],
+  ])("Given a held answer and a restore list ending in %s, When the sweep runs, Then the owner is unknown and nothing is marked", async (_name, lines) => {
+    // Given
+    await heldDoneAsk();
+    writeFileSync(restoreList, lines.map((line) => JSON.stringify(line)).join("\n") + "\n");
+    // When
+    const result = await service.sweepUnreachable(reach());
+    // Then
+    expect(result).toEqual({ closed: [], abandoned: [] });
+    expect(awaitingDelivery(store.get(WS, "A1")!)).toBe(true);
+    expect(marks()).toEqual([]);
   });
 
   it("Given an open ask whose owner has no Paseo record, When the sweep runs, Then the ask is done with the reason as its outcome and the close is logged", async () => {
@@ -275,7 +371,7 @@ describe("sweepUnreachable", () => {
     // When
     const result = await service.sweepUnreachable(reach());
     // Then
-    expect(result).toEqual({ closed: [`${WS}/A1`], cleared: [] });
+    expect(result).toEqual({ closed: [`${WS}/A1`], abandoned: [] });
     const ask = store.get(WS, "A1")!;
     expect(ask.status).toBe("done");
     expect(ask.outcome?.note).toBe(
@@ -296,7 +392,7 @@ describe("sweepUnreachable", () => {
     // When
     const result = await service.sweepUnreachable(reach());
     // Then
-    expect(result).toEqual({ closed: [], cleared: [] });
+    expect(result).toEqual({ closed: [], abandoned: [] });
     expect(store.list()).toEqual(before);
     expect(store.get(WS, "A2")?.undelivered?.messages).toHaveLength(1);
     expect(outbox.held(AGENT)).toHaveLength(1);
@@ -308,7 +404,7 @@ describe("sweepUnreachable", () => {
     // When
     const result = await service.sweepUnreachable(reach());
     // Then
-    expect(result).toEqual({ closed: [], cleared: [] });
+    expect(result).toEqual({ closed: [], abandoned: [] });
     expect(store.get(WS, "A1")?.status).toBe("in_progress");
   });
 
@@ -320,7 +416,7 @@ describe("sweepUnreachable", () => {
     // When
     const result = await service.sweepUnreachable(reach());
     // Then
-    expect(result).toEqual({ closed: [], cleared: [] });
+    expect(result).toEqual({ closed: [], abandoned: [] });
     expect(store.get(WS, "A1")?.status).toBe("in_progress");
   });
 
@@ -333,24 +429,11 @@ describe("sweepUnreachable", () => {
     // When
     const result = await service.sweepUnreachable(reach());
     // Then
-    expect(result).toEqual({ closed: [], cleared: [] });
+    expect(result).toEqual({ closed: [], abandoned: [] });
     expect(store.get(WS, "A1")?.status).toBe("in_progress");
   });
 
-  it("Given a held answer whose owner becomes reachable before the drop runs, When the sweep runs, Then the answer and its record are kept", async () => {
-    // Given: the first lookup (choosing candidates) says unreachable; the recheck inside the drop says reachable
-    await heldDoneAsk();
-    const answers: Reach[] = [{ reachable: false, reason: "archived with no restore row" }, { reachable: true }];
-    // When
-    const result = await service.sweepUnreachable(async () => answers.shift() ?? { reachable: true });
-    // Then
-    expect(result).toEqual({ closed: [], cleared: [] });
-    expect(outbox.held(AGENT)).toHaveLength(1);
-    expect(store.get(WS, "A1")?.undelivered?.messages).toHaveLength(1);
-    expect(log.filter((entry) => entry.verb === "clear_undelivered")).toEqual([]);
-  });
-
-  it("Given the act log throws, When the sweep would drop a held answer, Then the answer and its undelivered record are kept", async () => {
+  it("Given the act log throws, When the sweep marks a held answer, Then the mark stays on disk", async () => {
     // Given
     await heldDoneAsk();
     const failing = new AsksService(store, outbox, async () => WS, (entry) => {
@@ -359,22 +442,20 @@ describe("sweepUnreachable", () => {
     // When
     const result = await failing.sweepUnreachable(reach());
     // Then
-    expect(result).toEqual({ closed: [], cleared: [] });
-    expect(outbox.held(AGENT)).toHaveLength(1);
-    expect(store.get(WS, "A1")?.undelivered?.messages).toHaveLength(1);
+    expect(result).toEqual({ closed: [], abandoned: [`${WS}/A1`] });
+    expect(new AskStore(dir).get(WS, "A1")?.undelivered?.abandoned).toBeDefined();
   });
 
-  it("Given a held answer for an owner whose latest paused row names no worktree, When the sweep runs, Then the answer and its undelivered record are kept", async () => {
+  it("Given a held answer for an owner whose latest paused row names no worktree, When the sweep runs, Then it is not marked", async () => {
     // Given
     await heldDoneAsk();
     writeFileSync(restoreList, JSON.stringify({ agentId: AGENT, event: "paused" }) + "\n");
     // When
     const result = await service.sweepUnreachable(reach());
     // Then
-    expect(result).toEqual({ closed: [], cleared: [] });
-    expect(outbox.held(AGENT)).toHaveLength(1);
-    expect(store.get(WS, "A1")?.undelivered?.messages).toHaveLength(1);
-    expect(log.filter((entry) => entry.verb === "clear_undelivered")).toEqual([]);
+    expect(result).toEqual({ closed: [], abandoned: [] });
+    expect(awaitingDelivery(store.get(WS, "A1")!)).toBe(true);
+    expect(marks()).toEqual([]);
   });
 
   it("Given an open ask whose owner gets a usable paused row while the close looks the owner up, When the sweep runs, Then the ask stays open and the refusal is logged", async () => {
@@ -388,41 +469,22 @@ describe("sweepUnreachable", () => {
     // When
     const result = await pausing.sweepUnreachable(reach());
     // Then
-    expect(result).toEqual({ closed: [], cleared: [] });
+    expect(result).toEqual({ closed: [], abandoned: [] });
     expect(store.get(WS, "A1")?.status).toBe("in_progress");
     expect(log).toContainEqual(expect.objectContaining({ verb: "close", id: "A1", error: expect.stringContaining("AskOwnerReachableError") }));
   });
 
-  it("Given the ask file cannot be written, When the sweep would drop a held answer, Then nothing is dropped and no log line counts a drop", async () => {
+  it("Given the ask file cannot be written, When the sweep would mark a held answer, Then nothing is marked and the failure is logged without a count", async () => {
     // Given: a directory where the store writes its temp file makes the ask write fail
     await heldDoneAsk();
     mkdirSync(join(dir, "workspaces", `${encodeURIComponent(WS)}.json.tmp`));
     // When
     const result = await service.sweepUnreachable(reach());
     // Then
-    expect(result).toEqual({ closed: [], cleared: [] });
-    expect(outbox.held(AGENT)).toHaveLength(1);
-    expect(store.get(WS, "A1")?.undelivered?.messages).toHaveLength(1);
-    const lines = log.filter((entry) => entry.verb === "clear_undelivered") as AdminLogEntry[];
-    expect(lines.filter((entry) => entry.dropped !== undefined)).toEqual([]);
-    expect(lines.at(-1)?.error).toBeDefined();
-  });
-
-  it("Given a competing flush delivers the held answer before the drop runs, When the sweep runs, Then nothing is counted as dropped", async () => {
-    // Given: while the sweep looks the owner up, the owner comes back and a flush for it is queued
-    await heldDoneAsk();
-    const racing = async (): Promise<Reach> => {
-      courier.states.set(AGENT, "idle");
-      void outbox.flush(AGENT);
-      return { reachable: false, reason: "archived with no restore row" };
-    };
-    // When
-    const result = await service.sweepUnreachable(racing);
-    // Then
-    expect(courier.sent).toEqual([AGENT]);
-    expect(result).toEqual({ closed: [], cleared: [] });
-    expect(log.filter((entry) => entry.verb === "clear_undelivered")).toEqual([]);
-    expect(store.get(WS, "A1")?.undelivered).toBeUndefined();
+    expect(result).toEqual({ closed: [], abandoned: [] });
+    expect(new AskStore(dir).get(WS, "A1")?.undelivered?.abandoned).toBeUndefined();
+    expect(marks()).toEqual([expect.objectContaining({ error: expect.any(String) })]);
+    expect(marks()[0]?.abandoned).toBeUndefined();
   });
 
   it("Given the Paseo lookup throws, When the sweep runs, Then nothing changes", async () => {
@@ -437,7 +499,7 @@ describe("sweepUnreachable", () => {
     // When
     const result = await service.sweepUnreachable(reach());
     // Then
-    expect(result).toEqual({ closed: [], cleared: [] });
+    expect(result).toEqual({ closed: [], abandoned: [] });
     expect(store.list()).toEqual(before);
     expect(outbox.held(AGENT)).toHaveLength(1);
     expect(log).toHaveLength(logged);

@@ -4,7 +4,7 @@ import type { Outbox } from "./outbox";
  * One tick of the plugin's 20 s timer: flush pending answers, and run the reachability sweep when its period is due.
  * Contract: the sweep is gated only on its own period and on no sweep running, never on the outbox being busy; a
  * pending answer that cannot go out (its owner runs) starts a flush on every tick, which would otherwise starve the
- * sweep. The sweep's drops are serialized with flushes inside `Outbox.discard`.
+ * sweep. The sweep deletes nothing (it marks held answers abandoned), so it needs no ordering with flushes.
  */
 export function timerTick({
   outbox,

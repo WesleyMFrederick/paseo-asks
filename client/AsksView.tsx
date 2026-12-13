@@ -4,7 +4,7 @@ import { Icon, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/r
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import { actOnAsk, discussAsk, firstExpanded, listAsks, OPEN_STATUSES, readerAsks, refreshAsks, visibleActions, type Action, type Ask, type PrState } from "../shared/asks";
+import { actOnAsk, awaitingDelivery, discussAsk, firstExpanded, listAsks, OPEN_STATUSES, readerAsks, refreshAsks, visibleActions, type Action, type Ask, type PrState } from "../shared/asks";
 import { Markdown, openLink } from "./Markdown";
 
 export const POLL_MS = 4000;
@@ -62,8 +62,8 @@ export function AsksView({ theme, compact, workspaceId, openAgent }: ViewProps) 
 const SECTIONS: readonly (readonly [string, string, (ask: Ask) => boolean])[] = [
   ["open", "NEEDS YOU", (ask) => ask.status === "open"],
   ["in_progress", "IN PROGRESS", (ask) => ask.status === "in_progress"],
-  // Closed asks are listed only while an answer to them is undelivered.
-  ["undelivered", "NOT DELIVERED", (ask) => !OPEN_STATUSES.includes(ask.status) && ask.undelivered !== undefined],
+  // Closed asks are listed only while an answer to them is awaiting delivery (not given up on by the sweep).
+  ["undelivered", "NOT DELIVERED", (ask) => !OPEN_STATUSES.includes(ask.status) && awaitingDelivery(ask)],
 ];
 
 /** The asks list, collapsed rows that open on tap, split into NEEDS YOU, IN PROGRESS and NOT DELIVERED. Shared by the panel, the global screen and the pill popover. */
@@ -207,7 +207,7 @@ function AskRow(props: {
         <Text style={styles.title}>{ask.title}</Text>
         {ask.pr && <PrBadge pr={ask.pr} styles={styles} />}
         {ask.orphaned && <Text style={styles.orphaned}>orphaned</Text>}
-        {ask.undelivered && <Text style={styles.orphaned}>not delivered</Text>}
+        {awaitingDelivery(ask) && <Text style={styles.orphaned}>not delivered</Text>}
         <Text style={styles.age}>{age(ask.updatedAt)}</Text>
       </Pressable>
       {expanded && <AskDetail {...props} />}
@@ -296,7 +296,7 @@ function AskDetail({
       {ask.orphaned && (
         <Text style={styles.orphaned}>The agent that raised this is archived and cannot be woken. Answers are kept here, undelivered.</Text>
       )}
-      {ask.undelivered && (
+      {ask.undelivered && awaitingDelivery(ask) && (
         <View style={styles.undelivered}>
           <Text style={styles.orphaned}>Not delivered yet: {ask.undelivered.reason}</Text>
           {ask.undelivered.messages.map((message) => (

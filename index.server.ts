@@ -23,7 +23,7 @@ import { PrWatcher } from "./server/watcher";
 
 const FLUSH_EVERY_MS = 20_000;
 const PR_EVERY_MS = 120_000;
-/** How often asks whose owner can never be woken are closed or cleared. */
+/** How often asks whose owner can never be woken are closed or their held answers marked abandoned. */
 const SWEEP_EVERY_MS = 10 * 60_000;
 
 export default function contribute(server: PluginServerContext) {
@@ -104,8 +104,8 @@ export default function contribute(server: PluginServerContext) {
       ? () =>
           service
             .sweepUnreachable(reach)
-            .then(({ closed, cleared }) => {
-              if (closed.length + cleared.length) console.log(`[asks] reachability sweep closed ${closed.length}, cleared ${cleared.length}`);
+            .then(({ closed, abandoned }) => {
+              if (closed.length + abandoned.length) console.log(`[asks] reachability sweep closed ${closed.length}, marked ${abandoned.length} abandoned`);
             })
             .catch((error) => console.error("[asks] reachability sweep failed", error))
       : null,

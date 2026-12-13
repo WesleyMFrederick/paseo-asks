@@ -84,13 +84,30 @@ export function latestRow(restoreList: string, agentId: string): RestoreRow | un
     .at(-1);
 }
 
+/** The events the agent governor writes to its restore list (`src/agent-governor/src/restore-list.ts`). */
+export const RESTORE_EVENTS = ["paused", "resumed", "seeded"] as const;
+
+/** A restore row with a non-empty agent id and one of {@link RESTORE_EVENTS}, exactly. */
+export interface WellFormedRow {
+  agentId: string;
+  event: (typeof RESTORE_EVENTS)[number];
+  cwd?: unknown;
+}
+
 /** {@link readLatestRow}: the agent's latest row, no row, or `unknown` when the list cannot be trusted. */
-export type RestoreRead = { kind: "row"; row: RestoreRow } | { kind: "none" } | { kind: "unknown"; reason: string };
+export type RestoreRead = { kind: "row"; row: WellFormedRow } | { kind: "none" } | { kind: "unknown"; reason: string };
+
+function wellFormed(row: unknown): row is WellFormedRow {
+  if (typeof row !== "object" || row === null || Array.isArray(row) || !("agentId" in row) || !("event" in row)) return false;
+  const { agentId, event } = row;
+  return typeof agentId === "string" && agentId.trim() !== "" && RESTORE_EVENTS.some((known) => known === event);
+}
 
 /**
  * The agent's latest restore-list row, read and checked in one file read, for decisions that must not guess.
- * Contract: a missing or unreadable list, a last line that is not a row (a write in progress or a truncated row), or
- * any line naming the agent that is not a row is `unknown`; skipping it could select an older row.
+ * Contract: a missing or unreadable list, a last line that is not a well-formed row (a write in progress, a truncated
+ * row, no agent id, an event the governor does not write such as `" "`), or any such line naming the agent is
+ * `unknown`; skipping it could select an older row.
  */
 export function readLatestRow(restoreList: string, agentId: string): RestoreRead {
   let text: string;
@@ -101,10 +118,10 @@ export function readLatestRow(restoreList: string, agentId: string): RestoreRead
     return { kind: "unknown", reason: `cannot read restore list ${restoreList}: ${error instanceof Error ? error.message : String(error)}` };
   }
   const lines = text.split("\n").filter((line) => line.trim());
-  const rows = lines.map((line): RestoreRow | undefined => {
+  const rows = lines.map((line): WellFormedRow | undefined => {
     try {
       const row: unknown = JSON.parse(line);
-      return typeof row === "object" && row !== null && !Array.isArray(row) ? (row as RestoreRow) : undefined;
+      return wellFormed(row) ? row : undefined;
     } catch {
       return undefined;
     }

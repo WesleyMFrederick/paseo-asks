@@ -58,9 +58,18 @@ export const AskSchema = z.object({
   outcome: OutcomeSchema.optional(),
   /** The owning agent is archived but was not paused by the governor, or is gone, so it cannot be woken to hear answers. */
   orphaned: z.boolean().optional(),
-  /** Answers the plugin could not deliver yet; kept until they go out. */
+  /**
+   * Answers the plugin could not deliver yet; kept until they go out. `abandoned`: on a closed ask, the reachability
+   * sweep found every target can never be woken; the record stays (nothing is deleted) but the ask leaves the list.
+   * A new held answer or a reopen drops the mark.
+   */
   undelivered: z
-    .object({ at: z.string(), reason: z.string(), messages: z.array(z.object({ id: z.string(), text: z.string() })) })
+    .object({
+      at: z.string(),
+      reason: z.string(),
+      messages: z.array(z.object({ id: z.string(), text: z.string() })),
+      abandoned: z.object({ at: z.string(), reason: z.string() }).optional(),
+    })
     .optional(),
   /**
    * The plugin set in_progress because the owner is running or a human send is with it, so it may set it back to open;
@@ -84,9 +93,14 @@ export type Ask = z.infer<typeof AskSchema>;
 
 export const OPEN_STATUSES: readonly Ask["status"][] = ["open", "in_progress"];
 
-/** Asks the open-only list shows: open or in progress, plus closed ones whose answer is not delivered yet. */
+/** An answer to this ask is still waiting to be delivered: an `undelivered` record the sweep has not marked abandoned. */
+export function awaitingDelivery(ask: Pick<Ask, "undelivered">): boolean {
+  return ask.undelivered !== undefined && !ask.undelivered.abandoned;
+}
+
+/** Asks the open-only list shows: open or in progress, plus closed ones whose answer is still awaiting delivery. */
 export function stillListed(ask: Pick<Ask, "status" | "undelivered">): boolean {
-  return OPEN_STATUSES.includes(ask.status) || ask.undelivered !== undefined;
+  return OPEN_STATUSES.includes(ask.status) || awaitingDelivery(ask);
 }
 
 /** Actions available in an expanded ask card. */

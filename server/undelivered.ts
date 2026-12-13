@@ -11,10 +11,13 @@ export function undeliveredHooks(store: AskStore): OutboxHooks {
         const ask = store.get(delivery.workspaceId, delivery.askId);
         if (!ask) continue;
         const previous = ask.undelivered?.messages ?? [];
-        const messages = previous.some((message) => message.id === delivery.id) ? previous : [...previous, { id: delivery.id, text: delivery.text }];
+        const known = previous.some((message) => message.id === delivery.id);
+        const messages = known ? previous : [...previous, { id: delivery.id, text: delivery.text }];
+        // A re-hold of answers already given up on (a restart's reconcile, a retry) keeps the sweep's mark; a new answer drops it.
+        const abandoned = known ? ask.undelivered?.abandoned : undefined;
         // A closed ask gets the record too: a "done" answer still was not heard.
         const orphan = orphaned && OPEN_STATUSES.includes(ask.status) ? { orphaned: true } : {};
-        await store.update(ask.workspaceId, ask.id, { undelivered: { at: new Date().toISOString(), reason, messages }, ...orphan }, { touch: false });
+        await store.update(ask.workspaceId, ask.id, { undelivered: { at: new Date().toISOString(), reason, messages, ...(abandoned ? { abandoned } : {}) }, ...orphan }, { touch: false });
       }
     },
     // Removes only the delivered messages: an ask can still hold another answer, e.g. one to an owner it moved from.

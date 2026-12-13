@@ -21,8 +21,9 @@ export type OwnerReachOptions = { graceMs?: number; now?: () => number; pathExis
  * table). An archived owner is reachable only when its latest row is `paused` or `seeded` and that row's `cwd` still
  * exists. A failed Paseo lookup or a missing, unreadable or torn restore list ({@link readLatestRow}) is `unknown`, never unreachable.
  * Contract: an owner archived less than `graceMs` ago, or with a missing or unparsable archive time, is `unknown`.
- * Contract: an incomplete latest row (no string `event`, or a `paused`/`seeded` row without a non-empty string `cwd`)
- * is `unknown`: only a well-formed row naming a worktree that does not exist proves the worktree is gone.
+ * Contract: a malformed row (no non-empty agent id, or an event the governor does not write; see {@link readLatestRow})
+ * or a `paused`/`seeded` row without a non-empty string `cwd` is `unknown`:
+ * only a well-formed row naming a worktree that does not exist proves the worktree is gone.
  */
 export function ownerReach(
   presence: (agentId: string) => Promise<PaseoPresence>,
@@ -55,7 +56,6 @@ export function ownerReach(
     if (read.kind === "unknown") return { reachable: "unknown", reason: read.reason };
     if (read.kind === "none") return { reachable: false, reason: "archived with no restore row" };
     const { row } = read;
-    if (typeof row.event !== "string" || !row.event) return { reachable: "unknown", reason: `latest restore row for ${agentId} has no event` };
     const { event } = row;
     // The waker (governorWaker) resumes only an owner whose latest row is paused or seeded.
     if (event !== "paused" && event !== "seeded") return { reachable: false, reason: `archived; latest restore row is ${event}` };
