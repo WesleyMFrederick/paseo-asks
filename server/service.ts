@@ -496,7 +496,7 @@ export class AsksService {
     // An answer goes to the agent its outbox entry names (an ask can hold one to an owner it moved from).
     const targetsOf = (ask: Ask): string[] => [...new Set(ask.undelivered!.messages.map((message) => this.outbox.get(message.id)?.agentId ?? ask.ownerAgentId))];
     /** Writes the judged ask's new record if it is unchanged under the lock, then logs; true when written. */
-    const rewrite = async (ask: Ask, undelivered: NonNullable<Ask["undelivered"]>, verb: "clear_undelivered" | "relist_undelivered", reason: string): Promise<boolean> => {
+    const rewrite = async (ask: Ask, patch: Pick<Ask, "undelivered" | "orphaned">, verb: "clear_undelivered" | "relist_undelivered", reason: string): Promise<boolean> => {
       const record = ask.undelivered!;
       const base = { verb, workspaceId: ask.workspaceId, id: ask.id, by, ownerAgentId: ask.ownerAgentId, before: ask.status };
       const judged = JSON.stringify(record);
@@ -508,7 +508,7 @@ export class AsksService {
         throw new Error("changed since it was judged");
       };
       try {
-        const written = await this.store.update(ask.workspaceId, ask.id, { undelivered }, { touch: false, inLock: unchanged });
+        const written = await this.store.update(ask.workspaceId, ask.id, patch, { touch: false, inLock: unchanged });
         const count = verb === "clear_undelivered" ? { abandoned: record.messages.length } : { relisted: record.messages.length };
         try {
           this.log({ at: new Date().toISOString(), ...base, reason, after: written.status, ...count });
@@ -536,7 +536,9 @@ export class AsksService {
       if (!back.length) continue;
       const { abandoned: _mark, ...kept } = ask.undelivered!;
       const reason = back.map((agentId) => `owner ${agentId} can be reached again`).join("; ");
-      if (await rewrite(ask, kept, "relist_undelivered", reason)) relisted.push(`${ask.workspaceId}/${ask.id}`);
+      // The card's "owner cannot be woken" flag is cleared only when it is the ask's current owner that came back.
+      const orphan = back.includes(ask.ownerAgentId) ? { orphaned: undefined } : {};
+      if (await rewrite(ask, { undelivered: kept, ...orphan }, "relist_undelivered", reason)) relisted.push(`${ask.workspaceId}/${ask.id}`);
     }
 
     const abandoned: string[] = [];
@@ -550,7 +552,7 @@ export class AsksService {
       if (reasons.length !== targets.length) continue;
       const reason = reasons.join("; ");
       const abandonedAt = { at: new Date().toISOString(), reason };
-      if (await rewrite(ask, { ...ask.undelivered!, abandoned: abandonedAt }, "clear_undelivered", reason)) abandoned.push(`${ask.workspaceId}/${ask.id}`);
+      if (await rewrite(ask, { undelivered: { ...ask.undelivered!, abandoned: abandonedAt } }, "clear_undelivered", reason)) abandoned.push(`${ask.workspaceId}/${ask.id}`);
     }
     return { closed, abandoned, relisted };
   }

@@ -79,7 +79,19 @@ describe("ownerReach", () => {
     // When
     const result = await reach(AGENT);
     // Then
-    expect(result).toEqual({ reachable: false, reason: `restore row worktree ${gone} is gone` });
+    expect(result).toEqual({ reachable: false, reason: `restore row worktree ${gone} is gone or not a directory` });
+  });
+
+  it("Given an archived owner whose paused row names a regular file where the worktree was, When its reach is checked, Then it is unreachable", async () => {
+    // Given
+    const file = join(dir, "replaced-worktree");
+    writeFileSync(file, "not a worktree");
+    rows({ agentId: AGENT, event: "paused", cwd: file });
+    const reach = ownerReach(seen("archived"), restoreList);
+    // When
+    const result = await reach(AGENT);
+    // Then
+    expect(result).toEqual({ reachable: false, reason: `restore row worktree ${file} is gone or not a directory` });
   });
 
   it.each([
@@ -142,7 +154,7 @@ describe("ownerReach", () => {
 
   it("Given an archived owner and a restore list that vanishes after an existence check would pass, When its reach is checked, Then it is unknown", async () => {
     // Given: every path check says it exists, but the list is gone by the time it is read
-    const reach = ownerReach(seen("archived"), restoreList, { pathExists: () => true });
+    const reach = ownerReach(seen("archived"), restoreList, { isDirectory: () => true });
     // When
     const result = await reach(AGENT);
     // Then
@@ -322,6 +334,21 @@ describe("sweepUnreachable", () => {
     expect(log.filter((entry) => entry.verb === "relist_undelivered")).toEqual([
       expect.objectContaining({ workspaceId: WS, id: "A1", by: "asks-reachability-sweep", reason: `owner ${AGENT} can be reached again`, after: "done", relisted: 1 }),
     ]);
+  });
+
+  it("Given an abandoned ask flagged as orphaned whose owner is resumed by hand, When the sweep runs again, Then the relisted card no longer says its owner cannot be woken", async () => {
+    // Given
+    await heldDoneAsk();
+    await store.update(WS, "A1", { orphaned: true }, { touch: false });
+    await service.sweepUnreachable(reach());
+    presence = async () => presenceOf("live");
+    // When
+    const result = await service.sweepUnreachable(reach());
+    // Then
+    expect(result.relisted).toEqual([`${WS}/A1`]);
+    const ask = store.get(WS, "A1")!;
+    expect(ask.orphaned).toBeUndefined();
+    expect(ask.undelivered?.messages).toHaveLength(1);
   });
 
   it("Given an abandoned ask whose owner lookup fails, When the sweep runs again, Then it stays abandoned and nothing is logged", async () => {
