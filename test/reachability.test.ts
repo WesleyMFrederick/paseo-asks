@@ -387,6 +387,8 @@ describe("sweepUnreachable", () => {
     await heldDoneAsk();
     await store.update(WS, "A1", { orphaned: true }, { touch: false });
     await service.sweepUnreachable(reach());
+    const heldReason = store.get(WS, "A1")!.undelivered?.reason;
+    expect(heldReason).toBeTruthy();
     presence = async () => presenceOf("live");
     // When
     const result = await service.sweepUnreachable(reach());
@@ -395,7 +397,25 @@ describe("sweepUnreachable", () => {
     const ask = store.get(WS, "A1")!;
     expect(ask.orphaned).toBeUndefined();
     expect(ask.undelivered?.messages).toHaveLength(1);
-    expect(ask.undelivered?.reason).toMatch(new RegExp(`^owner ${AGENT} can be reached again; waiting for the next delivery \\(last failure: `));
+    expect(ask.undelivered?.reason).toBe(heldReason);
+  });
+
+  it("Given a relisted ask, When its held answer is re-held as on a plugin reload, Then the record carries the hold's messages and reason and the ask stays listed", async () => {
+    // Given
+    await heldDoneAsk();
+    await service.sweepUnreachable(reach());
+    presence = async () => presenceOf("live");
+    await service.sweepUnreachable(reach());
+    const message = store.get(WS, "A1")!.undelivered!.messages[0]!;
+    const delivery = { id: message.id, agentId: AGENT, workspaceId: WS, askId: "A1", text: message.text, createdAt: "", state: "held" as const, attempts: 0 };
+    // When
+    await undeliveredHooks(store).held!([delivery], { reason: "agent is gone", orphaned: false });
+    // Then
+    const ask = store.get(WS, "A1")!;
+    expect(ask.undelivered?.messages).toEqual([{ id: message.id, text: message.text }]);
+    expect(ask.undelivered?.reason).toBe("agent is gone");
+    expect(ask.undelivered?.abandoned).toBeUndefined();
+    expect(stillListed(ask)).toBe(true);
   });
 
   it("Given an abandoned ask whose owner lookup fails, When the sweep runs again, Then it stays abandoned and nothing is logged", async () => {

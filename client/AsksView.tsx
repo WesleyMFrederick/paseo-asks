@@ -298,7 +298,7 @@ function AskDetail({
       )}
       {ask.undelivered && awaitingDelivery(ask) && (
         <View style={styles.undelivered}>
-          <Text style={styles.orphaned}>Not delivered yet: {ask.undelivered.reason}</Text>
+          <Text style={styles.orphaned}>Not delivered yet (last failure: {ask.undelivered.reason})</Text>
           {ask.undelivered.messages.map((message) => (
             <Text key={message.id} style={styles.undeliveredText}>{message.text}</Text>
           ))}
