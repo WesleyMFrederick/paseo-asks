@@ -55,11 +55,19 @@ const execRunner: Runner = (command, { cwd, timeoutMs }) =>
     });
   });
 
+/** A restore-list row as far as the plugin reads it; other fields are ignored. */
+export interface RestoreRow {
+  agentId?: unknown;
+  event?: unknown;
+  ts?: unknown;
+  cwd?: unknown;
+}
+
 /**
  * The latest restore-list row for the agent (last line wins), or undefined when it has no row or there is no list.
  * Lines that are not JSON objects are skipped. Throws when the list exists but cannot be read (a directory, no access).
  */
-function latestRow(restoreList: string, agentId: string): { event?: unknown; ts?: unknown } | undefined {
+export function latestRow(restoreList: string, agentId: string): RestoreRow | undefined {
   if (!existsSync(restoreList)) return undefined;
   return readFileSync(restoreList, "utf8")
     .split("\n")
@@ -67,7 +75,7 @@ function latestRow(restoreList: string, agentId: string): { event?: unknown; ts?
     .flatMap((line) => {
       try {
         const row: unknown = JSON.parse(line);
-        return typeof row === "object" && row !== null ? [row as { agentId?: unknown; event?: unknown; ts?: unknown }] : [];
+        return typeof row === "object" && row !== null ? [row as RestoreRow] : [];
       } catch {
         return [];
       }
@@ -88,7 +96,7 @@ function latestEvent(restoreList: string, agentId: string): string | undefined {
 export function governorVerified(config: WakeConfig | null): (agentId: string, since: string) => Promise<boolean> {
   return async (agentId, since) => {
     if (!config) return false;
-    let row: { event?: unknown; ts?: unknown } | undefined;
+    let row: RestoreRow | undefined;
     try {
       row = latestRow(config.restoreList, agentId);
     } catch {

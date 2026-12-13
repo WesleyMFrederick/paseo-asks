@@ -12,6 +12,7 @@ import { listen } from "./server/listener";
 import { NUDGE, shouldNudge } from "./server/nudge";
 import { Outbox, type Courier } from "./server/outbox";
 import { dataDir } from "./server/paths";
+import { ownerReach, type PaseoPresence } from "./server/reachability";
 import { undeliveredHooks } from "./server/undelivered";
 import { governorVerified, governorWaker, loadWakeConfig, WakeConfigError, type WakeConfig } from "./server/wake";
 import { RunStatus, type FlipLogEntry } from "./server/run-status";
@@ -21,6 +22,8 @@ import { PrWatcher } from "./server/watcher";
 
 const FLUSH_EVERY_MS = 20_000;
 const PR_EVERY_MS = 120_000;
+/** How often asks whose owner can never be woken are closed or cleared. */
+const SWEEP_EVERY_MS = 10 * 60_000;
 
 export default function contribute(server: PluginServerContext) {
   const dir = dataDir();
@@ -84,6 +87,18 @@ export default function contribute(server: PluginServerContext) {
   const service = new AsksService(store, outbox, (agentId) => agents.workspaceOf(agentId), (entry) =>
     appendFileSync(actLog, `${JSON.stringify(entry)}\n`),
   logFlip, ownerState);
+  // Without wake.json no archived owner is wakeable, and a machine without the governor must not lose asks.
+  const reach = wakeConfig
+    ? ownerReach(async (agentId): Promise<PaseoPresence> => {
+        const handle = requirePaseo().agents.ref(agentId);
+        const found = await handle.refresh();
+        if (!found) return "gone";
+        return handle.archivedAt ? "archived" : "live";
+      }, wakeConfig.restoreList)
+    : null;
+  if (!reach) console.error("[asks] no wake.json; the reachability sweep is off, so asks of unreachable owners stay listed");
+  let sweeping = false;
+  let lastSweep = Number.NEGATIVE_INFINITY;
   const lastOutputs = new LastOutputs(dir);
   const gh = findGh();
   if (!gh) console.error("[asks] gh not found; PR asks will show no live status");
@@ -188,6 +203,19 @@ export default function contribute(server: PluginServerContext) {
           return state === "archived" ? "gone" : state;
         })
         .catch((error) => console.error("[asks] status reconcile failed", error));
+    }
+    if (paseo && reach && !outbox.busy() && !sweeping && Date.now() - lastSweep >= SWEEP_EVERY_MS) {
+      sweeping = true;
+      lastSweep = Date.now();
+      service
+        .sweepUnreachable(reach)
+        .then(({ closed, cleared }) => {
+          if (closed.length + cleared.length) console.log(`[asks] reachability sweep closed ${closed.length}, cleared ${cleared.length}`);
+        })
+        .catch((error) => console.error("[asks] reachability sweep failed", error))
+        .finally(() => {
+          sweeping = false;
+        });
     }
   }, FLUSH_EVERY_MS);
 

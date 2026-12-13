@@ -3,6 +3,7 @@ import { z } from "zod";
 import { ACTION_KINDS, ASK_KINDS, ASK_STATUSES, OPEN_STATUSES, type Ask, type CloseInputSchema, type ReassignInputSchema, type RelayInputSchema } from "../shared/asks";
 import { REFRESH } from "./nudge";
 import type { Delivery as OutboxDelivery, Outbox } from "./outbox";
+import type { Reach } from "./reachability";
 import type { FlipLogEntry } from "./run-status";
 import type { AskStore, NewAsk } from "./store";
 
@@ -101,10 +102,10 @@ export interface ActLogEntry extends ActInput {
 /** What the daemon says about an agent; "gone" means unknown or archived. */
 export type OwnerState = "running" | "idle" | "closed" | "gone";
 
-/** One line per admin move or close of an ask whose owner is closed, success or refusal. */
+/** One line per admin move or close of an ask whose owner is closed, and per sweep clear of an unreachable owner's answers; success or refusal. */
 export interface AdminLogEntry {
   at: string;
-  verb: "reassign" | "close";
+  verb: "reassign" | "close" | "clear_undelivered";
   workspaceId: string;
   id: string;
   by: string;
@@ -118,6 +119,8 @@ export interface AdminLogEntry {
   before?: Ask["status"];
   after?: Ask["status"];
   error?: string;
+  /** How many undelivered messages a `clear_undelivered` dropped. */
+  dropped?: number;
 }
 
 /** The ask's owner is running or idle; only the owner may close or hand off its ask. */
@@ -409,6 +412,79 @@ export class AsksService {
       this.log({ at: new Date().toISOString(), ...base, ownerAgentId: before?.ownerAgentId, ownerState: seen.ownerState, before: before?.status, error: error instanceof Error ? error.message : String(error) });
       throw error;
     }
+  }
+
+  /**
+   * Clears asks whose owner can never hear an answer. First each open ask with an unreachable owner is closed through
+   * `close()` (which re-checks the owner and logs), with the reason as its outcome. Then, on each closed ask, the
+   * never-sent answers whose target is unreachable leave the outbox and the ask's `undelivered` record, so a restart
+   * cannot re-hold them. An `unknown` reach changes nothing. Each agent is looked up once per sweep; per-ask failures
+   * are logged and skipped. Returns the `workspaceId/id` of every ask closed or cleared.
+   */
+  async sweepUnreachable(reach: (agentId: string) => Promise<Reach>, by = "asks-reachability-sweep"): Promise<{ closed: string[]; cleared: string[] }> {
+    const looked = new Map<string, Promise<Reach>>();
+    const reachOf = (agentId: string): Promise<Reach> => {
+      const known = looked.get(agentId);
+      if (known) return known;
+      const next = reach(agentId).catch((error): Reach => ({ reachable: "unknown", reason: error instanceof Error ? error.message : String(error) }));
+      looked.set(agentId, next);
+      return next;
+    };
+
+    const closed: string[] = [];
+    for (const ask of this.store.list().filter((ask) => OPEN_STATUSES.includes(ask.status))) {
+      const owner = await reachOf(ask.ownerAgentId);
+      if (owner.reachable !== false) continue;
+      const reason = `Owner ${ask.ownerAgentId} can never hear an answer (${owner.reason}); closed by the reachability sweep. Re-raise or queue the work if it is still wanted.`;
+      try {
+        await this.close({ workspaceId: ask.workspaceId, id: ask.id, reason, by });
+        closed.push(`${ask.workspaceId}/${ask.id}`);
+      } catch {
+        // close() logged the refusal (a live owner, or the ask closed meanwhile).
+      }
+    }
+
+    const cleared: string[] = [];
+    const waiting = [...this.outbox.pending(), ...this.outbox.held()];
+    for (const ask of this.store.list().filter((ask) => !OPEN_STATUSES.includes(ask.status))) {
+      const recorded = ask.undelivered?.messages ?? [];
+      // Held or pending in the outbox without a record too: reconcile would otherwise re-hold them onto the ask.
+      const candidates = [
+        ...recorded.flatMap((message) => {
+          const entry = this.outbox.get(message.id);
+          return entry?.state === "sent" ? [] : [{ id: message.id, target: entry?.agentId ?? ask.ownerAgentId }];
+        }),
+        ...waiting
+          .filter((entry) => entry.workspaceId === ask.workspaceId && entry.askId === ask.id && !recorded.some((message) => message.id === entry.id))
+          .map((entry) => ({ id: entry.id, target: entry.agentId })),
+      ];
+      const droppable: { id: string; target: string; reason: string }[] = [];
+      for (const candidate of candidates) {
+        const target = await reachOf(candidate.target);
+        if (target.reachable === false) droppable.push({ ...candidate, reason: target.reason });
+      }
+      if (!droppable.length) continue;
+      const ids = new Set(droppable.map((message) => message.id));
+      const reason = [...new Set(droppable.map((message) => `owner ${message.target} can never be woken: ${message.reason}`))].join("; ");
+      const base = { verb: "clear_undelivered" as const, workspaceId: ask.workspaceId, id: ask.id, by, reason, ownerAgentId: ask.ownerAgentId, before: ask.status };
+      try {
+        await this.outbox.discard([...ids]);
+        const current = this.store.get(ask.workspaceId, ask.id) ?? ask;
+        const record = current.undelivered;
+        const remaining = (record?.messages ?? []).filter((message) => !ids.has(message.id));
+        const patch = record && remaining.length ? { undelivered: { ...record, messages: remaining } } : { undelivered: undefined, orphaned: undefined };
+        // A hold that landed after the read above would be overwritten; the next sweep retries instead.
+        const unchanged = (latest: Ask) => {
+          if (JSON.stringify(latest.undelivered) !== JSON.stringify(record)) throw new Error(`${ask.workspaceId}/${ask.id} undelivered record changed during the sweep; retried next sweep`);
+        };
+        const updated = await this.store.update(ask.workspaceId, ask.id, patch, { touch: false, inLock: unchanged });
+        this.log({ at: new Date().toISOString(), ...base, after: updated.status, dropped: ids.size });
+        cleared.push(`${ask.workspaceId}/${ask.id}`);
+      } catch (error) {
+        this.log({ at: new Date().toISOString(), ...base, error: error instanceof Error ? error.message : String(error) });
+      }
+    }
+    return { closed, cleared };
   }
 
   private requireOpen(workspaceId: string, id: string): Ask {
