@@ -119,7 +119,9 @@ export interface AdminLogEntry {
   before?: Ask["status"];
   after?: Ask["status"];
   error?: string;
-  /** How many undelivered messages a `clear_undelivered` dropped. */
+  /** How many undelivered messages a `clear_undelivered` is about to drop: the intent line, written before any removal. */
+  dropping?: number;
+  /** How many undelivered messages a `clear_undelivered` actually dropped: the result line, written after the removal. */
   dropped?: number;
 }
 
@@ -152,6 +154,14 @@ export class AskOwnerChangedError extends Error {
   override readonly name = "AskOwnerChangedError";
   constructor(detail: string) {
     super(`AskOwnerChangedError: ${detail}`);
+  }
+}
+
+/** The sweep's last reach check before closing found the owner reachable (a usable restore row appeared) or unknown. */
+export class AskOwnerReachableError extends Error {
+  override readonly name = "AskOwnerReachableError";
+  constructor(detail: string) {
+    super(`AskOwnerReachableError: ${detail}`);
   }
 }
 
@@ -406,8 +416,10 @@ export class AsksService {
    * closed). Refuses, changing nothing, when the owner is live or the ask is closed or missing.
    * Contract: the ask is closed only if, inside the store lock, it is still open with the owner that was looked up; an
    * answer or a reassign during the lookup wins (AskAlreadyClosedError, AskOwnerChangedError).
+   * Contract: with `recheck` (the sweep), the owner's full reach is looked up last, right before the write (nothing but
+   * the store lock is awaited between them); a reachable or unknown owner refuses (AskOwnerReachableError).
    */
-  async close({ workspaceId, id, reason, by }: z.output<typeof CloseInputSchema>): Promise<{ ask: Ask }> {
+  async close({ workspaceId, id, reason, by }: z.output<typeof CloseInputSchema>, { recheck }: { recheck?: (agentId: string) => Promise<Reach> } = {}): Promise<{ ask: Ask }> {
     const base = { verb: "close" as const, workspaceId, id, by, reason };
     const before = this.store.get(workspaceId, id);
     const seen: { ownerState?: OwnerState } = {};
@@ -421,6 +433,13 @@ export class AsksService {
           throw new AskOwnerChangedError(`${workspaceId}/${id} moved from ${ask.ownerAgentId} to ${current.ownerAgentId} while its owner was looked up. Nothing was changed.`);
         }
       };
+      if (recheck) {
+        const now = await recheck(ask.ownerAgentId);
+        if (now.reachable !== false) {
+          const why = now.reachable === true ? "is reachable" : `has an unknown reach (${now.reason})`;
+          throw new AskOwnerReachableError(`${workspaceId}/${id} owner ${ask.ownerAgentId} ${why} on the last check before closing. Nothing was changed.`);
+        }
+      }
       const closed = await this.store.update(workspaceId, id, { status: "done", outcome: { note: reason, by: "agent", at: new Date().toISOString() } }, { inLock: stillSame });
       this.log({ at: new Date().toISOString(), ...base, ownerAgentId: ask.ownerAgentId, ownerState: seen.ownerState, before: ask.status, after: closed.status });
       return { ask: closed };
@@ -432,14 +451,16 @@ export class AsksService {
 
   /**
    * Clears asks whose owner can never hear an answer. First each open ask with an unreachable owner is closed through
-   * `close()` (which re-checks the owner and logs), with the reason as its outcome. Then, on each closed ask, the
-   * never-sent answers whose target is unreachable leave the outbox and the ask's `undelivered` record, so a restart
-   * cannot re-hold them. An `unknown` reach changes nothing. Each agent is looked up once per sweep to pick candidates;
-   * per-ask failures are logged and skipped.
+   * `close()` (which re-checks the owner, looks its reach up again right before the write, and logs), with the reason
+   * as its outcome. Then, on each closed ask, the never-sent answers whose target is unreachable leave the outbox and
+   * the ask's `undelivered` record, so a restart cannot re-hold them. An `unknown` reach changes nothing. Each agent is
+   * looked up once per sweep to pick candidates; per-ask failures are logged and skipped.
    * Contract: a drop is decided inside the outbox's serialized discard step: each target's reach is looked up again
-   * there (reachable or unknown keeps the answer), and the act-log line, then the `undelivered` record, are written
-   * before the outbox entries go, so a failed log or record write drops nothing. Answers a competing flush delivered
-   * are not dropped or counted; with nothing dropped there is no log line.
+   * there (reachable or unknown keeps the answer). An intent line (`dropping`), then the `undelivered` record, are
+   * written before the outbox entries go, so a failed log or record write drops nothing. Only after both the record
+   * and the outbox removal are written is a result line (`dropped`, the count actually removed) appended; no line
+   * claims a drop that did not happen. Answers a competing flush delivered are not dropped or counted; with nothing
+   * to drop there is no log line.
    * Returns the `workspaceId/id` of every ask closed or cleared.
    */
   async sweepUnreachable(reach: (agentId: string) => Promise<Reach>, by = "asks-reachability-sweep"): Promise<{ closed: string[]; cleared: string[] }> {
@@ -460,10 +481,10 @@ export class AsksService {
       if (owner.reachable !== false) continue;
       const reason = `Owner ${ask.ownerAgentId} can never hear an answer (${owner.reason}); closed by the reachability sweep. Re-raise or queue the work if it is still wanted.`;
       try {
-        await this.close({ workspaceId: ask.workspaceId, id: ask.id, reason, by });
+        await this.close({ workspaceId: ask.workspaceId, id: ask.id, reason, by }, { recheck: lookUp });
         closed.push(`${ask.workspaceId}/${ask.id}`);
       } catch {
-        // close() logged the refusal (a live owner, or the ask closed or moved meanwhile).
+        // close() logged the refusal (a live or now reachable owner, or the ask closed or moved meanwhile).
       }
     }
 
@@ -488,8 +509,9 @@ export class AsksService {
       if (!targets.size) continue;
       const base = { verb: "clear_undelivered" as const, workspaceId: ask.workspaceId, id: ask.id, by, ownerAgentId: ask.ownerAgentId, before: ask.status };
       const dropped: { id: string; target: string; reason: string }[] = [];
+      const plan: { reason?: string; after?: Ask["status"]; recordOnly?: number } = {};
       try {
-        await this.outbox.discard([...targets.keys()], async (droppable) => {
+        const removed = await this.outbox.discard([...targets.keys()], async (droppable) => {
           // Inside the outbox's serialized step: no flush can deliver or hold these meanwhile. A record message with no
           // outbox entry is dropped from the record alone; a sent one is skipped.
           const recheck = [
@@ -503,9 +525,11 @@ export class AsksService {
           if (!dropped.length) return [];
           const ids = new Set(dropped.map((message) => message.id));
           const current = this.store.get(ask.workspaceId, ask.id) ?? ask;
-          const reason = [...new Set(dropped.map((message) => `owner ${message.target} can never be woken: ${message.reason}`))].join("; ");
-          // Logged before anything is removed: a throw here drops nothing.
-          this.log({ at: new Date().toISOString(), ...base, reason, after: current.status, dropped: ids.size });
+          plan.reason = [...new Set(dropped.map((message) => `owner ${message.target} can never be woken: ${message.reason}`))].join("; ");
+          plan.after = current.status;
+          plan.recordOnly = dropped.filter((message) => !droppable.some((entry) => entry.id === message.id)).length;
+          // Intent, logged before anything is removed: a throw here drops nothing.
+          this.log({ at: new Date().toISOString(), ...base, reason: plan.reason, after: plan.after, dropping: ids.size });
           const record = current.undelivered;
           const remaining = (record?.messages ?? []).filter((message) => !ids.has(message.id));
           const patch = record && remaining.length ? { undelivered: { ...record, messages: remaining } } : { undelivered: undefined, orphaned: undefined };
@@ -516,7 +540,15 @@ export class AsksService {
           await this.store.update(ask.workspaceId, ask.id, patch, { touch: false, inLock: unchanged });
           return [...ids];
         });
-        if (dropped.length) cleared.push(`${ask.workspaceId}/${ask.id}`);
+        const committed = removed.length + (plan.recordOnly ?? 0);
+        if (!committed) continue;
+        cleared.push(`${ask.workspaceId}/${ask.id}`);
+        try {
+          this.log({ at: new Date().toISOString(), ...base, reason: plan.reason ?? "", after: plan.after, dropped: committed });
+        } catch (logError) {
+          // The drop is on disk and its intent line is logged; only the count line is missing.
+          console.error("[asks] reachability sweep could not log the result of a drop", logError);
+        }
       } catch (error) {
         const reason = [...new Set([...targets.values()].map((target) => `owner ${target} can never be woken`))].join("; ");
         try {

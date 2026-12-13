@@ -1,4 +1,4 @@
-import { appendFileSync, mkdtempSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
@@ -80,6 +80,21 @@ describe("ownerReach", () => {
     const result = await reach(AGENT);
     // Then
     expect(result).toEqual({ reachable: false, reason: `restore row worktree ${gone} is gone` });
+  });
+
+  it.each([
+    ["a paused row with no cwd", { event: "paused" }, `latest restore row for ${AGENT} (paused) names no worktree`],
+    ["a paused row with a blank cwd", { event: "paused", cwd: " " }, `latest restore row for ${AGENT} (paused) names no worktree`],
+    ["a seeded row whose cwd is not a string", { event: "seeded", cwd: 42 }, `latest restore row for ${AGENT} (seeded) names no worktree`],
+    ["a row with no event", { cwd: "/no/such/worktree" }, `latest restore row for ${AGENT} has no event`],
+  ])("Given an archived owner whose latest row is %s, When its reach is checked, Then it is unknown", async (_name, fields, reason) => {
+    // Given
+    rows({ agentId: AGENT, ...fields });
+    const reach = ownerReach(seen("archived"), restoreList);
+    // When
+    const result = await reach(AGENT);
+    // Then
+    expect(result).toEqual({ reachable: "unknown", reason });
   });
 
   it("Given an archived owner with no restore row, When its reach is checked, Then it is unreachable", async () => {
@@ -240,6 +255,10 @@ describe("sweepUnreachable", () => {
       after: "done",
       dropped: 1,
     });
+    expect(log.filter((entry) => entry.verb === "clear_undelivered").map((entry) => [(entry as AdminLogEntry).dropping, (entry as AdminLogEntry).dropped])).toEqual([
+      [1, undefined],
+      [undefined, 1],
+    ]);
 
     // When: the plugin restarts
     const revivedStore = new AskStore(dir);
@@ -343,6 +362,50 @@ describe("sweepUnreachable", () => {
     expect(result).toEqual({ closed: [], cleared: [] });
     expect(outbox.held(AGENT)).toHaveLength(1);
     expect(store.get(WS, "A1")?.undelivered?.messages).toHaveLength(1);
+  });
+
+  it("Given a held answer for an owner whose latest paused row names no worktree, When the sweep runs, Then the answer and its undelivered record are kept", async () => {
+    // Given
+    await heldDoneAsk();
+    writeFileSync(restoreList, JSON.stringify({ agentId: AGENT, event: "paused" }) + "\n");
+    // When
+    const result = await service.sweepUnreachable(reach());
+    // Then
+    expect(result).toEqual({ closed: [], cleared: [] });
+    expect(outbox.held(AGENT)).toHaveLength(1);
+    expect(store.get(WS, "A1")?.undelivered?.messages).toHaveLength(1);
+    expect(log.filter((entry) => entry.verb === "clear_undelivered")).toEqual([]);
+  });
+
+  it("Given an open ask whose owner gets a usable paused row while the close looks the owner up, When the sweep runs, Then the ask stays open and the refusal is logged", async () => {
+    // Given: the sweep picks the ask (archived, no restore row); the governor writes a paused row during close()'s owner lookup
+    await service.callTool(AGENT, "ask_create", question);
+    presence = async () => presenceOf("archived");
+    const pausing = new AsksService(store, outbox, async () => WS, (entry) => log.push(entry), () => {}, async () => {
+      writeFileSync(restoreList, JSON.stringify({ agentId: AGENT, event: "paused", cwd: dir }) + "\n");
+      return "gone";
+    });
+    // When
+    const result = await pausing.sweepUnreachable(reach());
+    // Then
+    expect(result).toEqual({ closed: [], cleared: [] });
+    expect(store.get(WS, "A1")?.status).toBe("in_progress");
+    expect(log).toContainEqual(expect.objectContaining({ verb: "close", id: "A1", error: expect.stringContaining("AskOwnerReachableError") }));
+  });
+
+  it("Given the ask file cannot be written, When the sweep would drop a held answer, Then nothing is dropped and no log line counts a drop", async () => {
+    // Given: a directory where the store writes its temp file makes the ask write fail
+    await heldDoneAsk();
+    mkdirSync(join(dir, "workspaces", `${encodeURIComponent(WS)}.json.tmp`));
+    // When
+    const result = await service.sweepUnreachable(reach());
+    // Then
+    expect(result).toEqual({ closed: [], cleared: [] });
+    expect(outbox.held(AGENT)).toHaveLength(1);
+    expect(store.get(WS, "A1")?.undelivered?.messages).toHaveLength(1);
+    const lines = log.filter((entry) => entry.verb === "clear_undelivered") as AdminLogEntry[];
+    expect(lines.filter((entry) => entry.dropped !== undefined)).toEqual([]);
+    expect(lines.at(-1)?.error).toBeDefined();
   });
 
   it("Given a competing flush delivers the held answer before the drop runs, When the sweep runs, Then nothing is counted as dropped", async () => {
