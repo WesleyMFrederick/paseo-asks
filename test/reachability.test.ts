@@ -395,6 +395,7 @@ describe("sweepUnreachable", () => {
     const ask = store.get(WS, "A1")!;
     expect(ask.orphaned).toBeUndefined();
     expect(ask.undelivered?.messages).toHaveLength(1);
+    expect(ask.undelivered?.reason).toMatch(new RegExp(`^owner ${AGENT} can be reached again; waiting for the next delivery \\(last failure: `));
   });
 
   it("Given an abandoned ask whose owner lookup fails, When the sweep runs again, Then it stays abandoned and nothing is logged", async () => {

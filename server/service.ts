@@ -538,7 +538,9 @@ export class AsksService {
       const reason = back.map((agentId) => `owner ${agentId} can be reached again`).join("; ");
       // The card's "owner cannot be woken" flag is cleared only when it is the ask's current owner that came back.
       const orphan = back.includes(ask.ownerAgentId) ? { orphaned: undefined } : {};
-      if (await rewrite(ask, { undelivered: kept, ...orphan }, "relist_undelivered", reason)) relisted.push(`${ask.workspaceId}/${ask.id}`);
+      // The card shows this reason: say the owner is back and label the hold's error as the last failure, not the state now.
+      const shown = `${reason}; waiting for the next delivery (last failure: ${kept.reason})`;
+      if (await rewrite(ask, { undelivered: { ...kept, reason: shown }, ...orphan }, "relist_undelivered", reason)) relisted.push(`${ask.workspaceId}/${ask.id}`);
     }
 
     const abandoned: string[] = [];
