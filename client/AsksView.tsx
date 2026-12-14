@@ -31,6 +31,7 @@ import { Markdown } from "@getpaseo/plugin/client/ui";
 import { OpenPrContext } from "./inbox";
 import { openLink } from "./open-link";
 import { askQueue, type QueueFilter } from "./queue";
+import { popoverLayout } from "./popover-layout";
 import { useSnoozedWorkspaceIds } from "./snoozed";
 
 export const POLL_MS = 4000;
@@ -315,6 +316,7 @@ export function AgentAsks(props: {
 }) {
   const { theme, compact, workspaceId, agentId, openAgent, onOpenWide } = props;
   const styles = useMemo(() => makeStyles(theme, compact), [theme, compact]);
+  const layout = useMemo(() => popoverLayout(compact), [compact]);
   // Every workspace: relayed asks can live in another one.
   const asks = useAsks();
   const [toggled, setToggled] = useState<ReadonlySet<string> | null>(null);
@@ -344,7 +346,7 @@ export function AgentAsks(props: {
   ];
   const names = asks.data.workspaceNames;
   return (
-    <View style={styles.popover}>
+    <ScrollView style={layout.scroll} contentContainerStyle={layout.content} keyboardShouldPersistTaps="handled">
       {listed.length === 0 && <Text style={styles.muted}>This agent has no open asks.</Text>}
       <StatusSections
         asks={listed}
@@ -380,7 +382,7 @@ export function AgentAsks(props: {
         />
         {onOpenWide && <Button styles={styles} label="Open wide" onPress={onOpenWide} />}
       </View>
-    </View>
+    </ScrollView>
   );
 }
 
@@ -1024,8 +1026,6 @@ function makeStyles(theme: PluginTheme, compact: boolean) {
     },
     queueEmpty: { flexDirection: "row" as const, gap: 12, paddingVertical: 24 },
     queueEmptyText: { color: colors.foregroundMuted, fontSize: 14, lineHeight: 21, flex: 1 },
-    // The host popover already pads, scrolls and caps the size (420×440); sizing it here again clips it.
-    popover: { gap: 8 },
     inline: { gap: 6, paddingVertical: 4 },
     group: { gap: 12 },
     section: { gap: 6 },
