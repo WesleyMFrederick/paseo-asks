@@ -225,7 +225,12 @@ export default function contribute(server: PluginServerContext) {
     if (workspaceId) return { asks, latestRelays: latest };
     // The global screen has no workspace context, so client state hooks can't resolve names there.
     // Background and archived asks remain available by workspace, but stay out of the global queue.
-    const live = await activeWorkspaces(api);
+    const live = await activeWorkspaces(api).catch((error: unknown) => {
+      // A failed lookup keeps the saved asks and their buttons, without workspace names.
+      console.error("[asks] workspace lookup failed; listing saved asks without names:", error);
+      return null;
+    });
+    if (!live) return { asks, composerAsks: asks, latestRelays: latest };
     return {
       ...asksForSurfaces(asks, live),
       latestRelays: latest,

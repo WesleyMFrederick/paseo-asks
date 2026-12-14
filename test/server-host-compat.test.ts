@@ -1,12 +1,13 @@
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as hostServer from "@getpaseo/plugin/server";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import type { AgentTimelineItem } from "@getpaseo/protocol/agent-types";
 import ts from "typescript";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi, type Mock } from "vitest";
 import contribute from "../index.server";
+import { listAsks } from "../shared/asks";
 import { latestTurn } from "../server/host-sdk";
 import { NUDGE } from "../server/nudge";
 
@@ -174,5 +175,37 @@ describe("installed Paseo 0.17.2 host contract", () => {
       expect(create).not.toHaveBeenCalled();
       expect(listModels).not.toHaveBeenCalled();
     });
+  });
+
+  it("keeps the global list's saved asks and buttons when the workspace lookup fails", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await withHost(async (host, dir) => {
+        const ask = {
+          id: "A1",
+          workspaceId: "wks_1",
+          ownerAgentId: "owner",
+          kind: "decision",
+          title: "Ship it?",
+          actions: [{ id: "yes", label: "Yes", kind: "resolve" }],
+          links: [],
+          status: "open",
+          createdAt: "2026-12-14T00:00:00.000Z",
+          updatedAt: "2026-12-14T00:00:00.000Z",
+        };
+        mkdirSync(join(dir, "workspaces"), { recursive: true });
+        writeFileSync(join(dir, "workspaces", `${encodeURIComponent("wks_1")}.json`), JSON.stringify({ nextId: 2, asks: [ask] }));
+        const handle = host.context.handle as unknown as Mock;
+        const handler = handle.mock.calls.find(([contract]) => contract === listAsks)![1] as HookHandler;
+        const api = { workspaces: { list: async () => { throw new Error("daemon gone"); } } };
+        const result = await handler({}, { paseo: api }) as { asks: unknown[]; composerAsks: unknown[]; workspaceNames?: unknown };
+        const saved = expect.objectContaining({ id: "A1", actions: [expect.objectContaining({ id: "yes", label: "Yes" })] });
+        expect(result.asks).toEqual([saved]);
+        expect(result.composerAsks).toEqual([saved]);
+        expect(result.workspaceNames).toBeUndefined();
+      });
+    } finally {
+      error.mockRestore();
+    }
   });
 });
