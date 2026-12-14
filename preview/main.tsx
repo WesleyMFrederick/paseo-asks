@@ -96,6 +96,11 @@ createRoot(document.getElementById("root")!).render(
     <Frame id="cos-phone-pill" title={`CoS pill "${pillLabel(asks, "cos")}" (phone sheet)`} width={390} height={640}>
       <AgentAsks theme={theme} compact workspaceId="cos-ws" agentId="cos" />
     </Frame>
+    {/* The #12088 raw bounded canvas on a phone: the host's capped sheet body, with no scroll wrapper or padding. The
+        web agent's one ask starts collapsed and fits; expanded, it outgrows the box and must scroll (test:scroll). */}
+    <View testID="phone-sheet-bounded" style={{ width: 390, height: 300, overflow: "hidden", backgroundColor: theme.colors.surface0 }}>
+      <AgentAsks theme={theme} compact workspaceId="web" agentId="web" />
+    </View>
     <Frame id="chat" title="Agent chat" width={620} height={700}>
       <View style={{ padding: 16, gap: 12, backgroundColor: theme.colors.surface0, flex: 1 }}>
         <AskCard

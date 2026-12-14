@@ -27,11 +27,10 @@ import {
 } from "../shared/asks";
 import { displaySettings } from "../shared/settings";
 import type { AskCard as AskCardData } from "../shared/timeline";
-import { Markdown } from "@getpaseo/plugin/client/ui";
+import { Markdown, ScrollView as SheetScrollView } from "@getpaseo/plugin/client/ui";
 import { OpenPrContext } from "./inbox";
 import { openLink } from "./open-link";
 import { askQueue, type QueueFilter } from "./queue";
-import { popoverLayout } from "./popover-layout";
 import { useSnoozedWorkspaceIds } from "./snoozed";
 
 export const POLL_MS = 4000;
@@ -316,7 +315,6 @@ export function AgentAsks(props: {
 }) {
   const { theme, compact, workspaceId, agentId, openAgent, onOpenWide } = props;
   const styles = useMemo(() => makeStyles(theme, compact), [theme, compact]);
-  const layout = useMemo(() => popoverLayout(compact), [compact]);
   // Every workspace: relayed asks can live in another one.
   const asks = useAsks();
   const [toggled, setToggled] = useState<ReadonlySet<string> | null>(null);
@@ -346,43 +344,45 @@ export function AgentAsks(props: {
   ];
   const names = asks.data.workspaceNames;
   return (
-    <ScrollView style={layout.scroll} contentContainerStyle={layout.content} keyboardShouldPersistTaps="handled">
-      {listed.length === 0 && <Text style={styles.muted}>This agent has no open asks.</Text>}
-      <StatusSections
-        asks={listed}
-        styles={styles}
-        renderRow={(ask) => {
-          const key = `${ask.workspaceId}/${ask.id}`;
-          return (
-            <AskRow
-              key={key}
-              ask={ask}
-              styles={styles}
-              theme={theme}
-              place={ask.workspaceId === workspaceId ? undefined : (names?.[ask.workspaceId] ?? ask.workspaceId)}
-              expanded={expanded.has(key)}
-              onToggle={() => {
-                const next = new Set(expanded);
-                if (next.has(key)) next.delete(key);
-                else next.add(key);
-                setToggled(next);
-              }}
-              openAgent={openAgent}
-              viewingAgentId={agentId}
-            />
-          );
-        }}
-      />
-      <View style={styles.buttons}>
-        <Button
+    <View style={styles.sheetFrame}>
+      <SheetScrollView style={styles.sheetScroll} contentContainerStyle={styles.sheetContent} keyboardShouldPersistTaps="handled">
+        {listed.length === 0 && <Text style={styles.muted}>This agent has no open asks.</Text>}
+        <StatusSections
+          asks={listed}
           styles={styles}
-          label={mutation.isPending ? "Asking…" : "Refresh asks"}
-          disabled={mutation.isPending}
-          onPress={() => mutation.mutate()}
+          renderRow={(ask) => {
+            const key = `${ask.workspaceId}/${ask.id}`;
+            return (
+              <AskRow
+                key={key}
+                ask={ask}
+                styles={styles}
+                theme={theme}
+                place={ask.workspaceId === workspaceId ? undefined : (names?.[ask.workspaceId] ?? ask.workspaceId)}
+                expanded={expanded.has(key)}
+                onToggle={() => {
+                  const next = new Set(expanded);
+                  if (next.has(key)) next.delete(key);
+                  else next.add(key);
+                  setToggled(next);
+                }}
+                openAgent={openAgent}
+                viewingAgentId={agentId}
+              />
+            );
+          }}
         />
-        {onOpenWide && <Button styles={styles} label="Open wide" onPress={onOpenWide} />}
-      </View>
-    </ScrollView>
+        <View style={styles.buttons}>
+          <Button
+            styles={styles}
+            label={mutation.isPending ? "Asking…" : "Refresh asks"}
+            disabled={mutation.isPending}
+            onPress={() => mutation.mutate()}
+          />
+          {onOpenWide && <Button styles={styles} label="Open wide" onPress={onOpenWide} />}
+        </View>
+      </SheetScrollView>
+    </View>
   );
 }
 
@@ -968,6 +968,12 @@ function makeStyles(theme: PluginTheme, compact: boolean) {
   return {
     screen: { flex: 1, backgroundColor: colors.surface0 },
     content: { padding: compact ? 12 : 16, gap: 16 },
+    // Composer-pill popover (upstream Paseo #12088): a flex-filling scroller in a `flex: 1, minHeight: 0` frame. The
+    // host sizes the sheet to its content up to the cap and owns the bottom safe-area inset; a scroller that hugs its
+    // content instead makes the host keep its first height, so an expanded ask grew past the cap instead of scrolling.
+    sheetFrame: { flex: 1, minHeight: 0 },
+    sheetScroll: { flex: 1 },
+    sheetContent: { padding: compact ? 12 : 16, gap: 8 },
     queueContent: { paddingHorizontal: compact ? 12 : 32, paddingVertical: compact ? 16 : 24 },
     queueWidth: { width: "100%" as const, maxWidth: 960, alignSelf: "center" as const },
     filters: { flexDirection: "row" as const, flexWrap: "wrap" as const, gap: 4 },
