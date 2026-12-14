@@ -1,5 +1,5 @@
 import { statSync } from "node:fs";
-import { readRestoreList } from "./restore-list";
+import { readRestoreList, restoreListFingerprint } from "./restore-list";
 import type { GovernorRow } from "./restore-list";
 
 /** Whether an ask's owner can still hear an answer. `unknown`: a lookup failed, so nothing may be done about it. */
@@ -17,8 +17,14 @@ export const ARCHIVE_GRACE_MS = 30 * 60_000;
 /** Test seams for {@link ownerReach}; defaults are the real clock, the real directory check and {@link ARCHIVE_GRACE_MS}. */
 export type OwnerReachOptions = { graceMs?: number; now?: () => number; isDirectory?: (path: string) => boolean };
 
-/** Looks up several owners against one read of the restore list; answers in the order asked. */
-export type ReachAll = (agentIds: readonly string[]) => Promise<Reach[]>;
+/**
+ * One {@link ReachAll} answer: each owner's reach in the order asked, and whether the restore list still holds the
+ * bytes they were judged against. `listUnchanged` is synchronous so a write can call it inside the store lock.
+ */
+export type ReachCheck = { reaches: Reach[]; listUnchanged: () => boolean };
+
+/** Looks up several owners against one read of the restore list. */
+export type ReachAll = (agentIds: readonly string[]) => Promise<ReachCheck>;
 
 /** Contract: a missing path, or one under a regular file (`ENOTDIR`), is not a directory; any other stat error throws (unknown). */
 function directoryAt(path: string): boolean {
@@ -39,6 +45,8 @@ function directoryAt(path: string): boolean {
  * Contract: a missing or unreadable list, or one with any line the governor's schema rejects, makes every owner of the
  * call `unknown` (gone and live ones too), with the list's reason: nothing is closed, marked, relisted or cleared.
  * Contract: an owner archived less than `graceMs` ago, or with a missing or unparsable archive time, is `unknown`.
+ * Contract: `listUnchanged` re-reads the list and is true only while its bytes hash to those judged; a list that was
+ * unusable, or is unreadable now, is never unchanged.
  */
 export function ownerReach(
   presence: (agentId: string) => Promise<PaseoPresence>,
@@ -75,7 +83,10 @@ export function ownerReach(
     );
     // Read last, once: a list that is missing, unreadable or has any bad line (maybe a pause still being written) proves nothing.
     const list = readRestoreList(restoreList);
-    if (!list.usable) return agentIds.map((): Reach => ({ reachable: "unknown", reason: list.reason }));
-    return agentIds.map((agentId, index) => judge(seen[index]!, list.rows, agentId));
+    if (!list.usable) return { reaches: agentIds.map((): Reach => ({ reachable: "unknown", reason: list.reason })), listUnchanged: () => false };
+    return {
+      reaches: agentIds.map((agentId, index) => judge(seen[index]!, list.rows, agentId)),
+      listUnchanged: () => restoreListFingerprint(restoreList) === list.fingerprint,
+    };
   };
 }

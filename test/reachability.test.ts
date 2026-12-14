@@ -24,7 +24,7 @@ const governorRow = (agentId: string, event: "paused" | "resumed" | "seeded", cw
 });
 const jsonl = (...rows: object[]) => rows.map((row) => JSON.stringify(row)).join("\n") + "\n";
 /** A reach that answers each owner on its own, for sweeps driven by scripted answers. */
-const each = (one: (agentId: string) => Promise<Reach>): ReachAll => (agentIds) => Promise.all(agentIds.map(one));
+const each = (one: (agentId: string) => Promise<Reach>): ReachAll => async (agentIds) => ({ reaches: await Promise.all(agentIds.map(one)), listUnchanged: () => true });
 
 class FakeCourier implements Courier {
   states = new Map<string, AgentState>();
@@ -45,7 +45,7 @@ describe("ownerReach", () => {
   let restoreList: string;
   const rows = (...lines: object[]) => writeFileSync(restoreList, jsonl(...lines));
   const seen = (state: PaseoPresence["state"], archivedAt?: string) => async () => presenceOf(state, archivedAt);
-  const reachOf = async (presence: (agentId: string) => Promise<PaseoPresence>, options?: OwnerReachOptions) => (await ownerReach(presence, restoreList, options)([AGENT]))[0];
+  const reachOf = async (presence: (agentId: string) => Promise<PaseoPresence>, options?: OwnerReachOptions) => (await ownerReach(presence, restoreList, options)([AGENT])).reaches[0];
 
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), "asks-reach-"));
@@ -131,7 +131,7 @@ describe("ownerReach", () => {
     rmSync(restoreList);
     const presences = new Map<string, PaseoPresence>([["gone", presenceOf("gone")], ["live", presenceOf("live")], ["archived", presenceOf("archived")]]);
     // When
-    const result = await ownerReach(async (agentId) => presences.get(agentId)!, restoreList)(["gone", "live", "archived"]);
+    const result = (await ownerReach(async (agentId) => presences.get(agentId)!, restoreList)(["gone", "live", "archived"])).reaches;
     // Then
     const missing = { reachable: "unknown", reason: `restore list ${restoreList} is missing` };
     expect(result).toEqual([missing, missing, missing]);
@@ -155,7 +155,7 @@ describe("ownerReach", () => {
     rows(governorRow("agent-2", "paused", dir), governorRow("agent-3", "resumed", dir, { [field]: undefined }), governorRow("agent-4", "paused", dir));
     const presences = new Map<string, PaseoPresence>([["gone", presenceOf("gone")], ["live", presenceOf("live")]]);
     // When
-    const result = await ownerReach(async (agentId) => presences.get(agentId)!, restoreList)(["gone", "live"]);
+    const result = (await ownerReach(async (agentId) => presences.get(agentId)!, restoreList)(["gone", "live"])).reaches;
     // Then
     const bad = { reachable: "unknown", reason: `restore list ${restoreList} line 2 is not a governor row: ${problem}` };
     expect(result).toEqual([bad, bad]);
@@ -168,6 +168,8 @@ describe("ownerReach", () => {
     ["a row with a blank cwd", governorRow("agent-2", "paused", " ")],
     ["a row with a whitespace event", { ...governorRow("agent-2", "paused", "/w"), event: " " }],
     ["a row with a negative dirtyFiles", governorRow("agent-2", "paused", "/w", { dirtyFiles: -1 })],
+    ["a row whose dirtyFiles is 2 ** 53, past the safe integers", governorRow("agent-2", "paused", "/w", { dirtyFiles: 2 ** 53 })],
+    ["a row whose dirtyFiles is 1e300", governorRow("agent-2", "paused", "/w", { dirtyFiles: 1e300 })],
     ["a row with a blank open ask", governorRow("agent-2", "paused", "/w", { openAsks: [""] })],
     ["a row with an unparsable ts", governorRow("agent-2", "paused", "/w", { ts: "yesterday" })],
     ["a row with a blank parentAgentId", governorRow("agent-2", "paused", "/w", { parentAgentId: "" })],
@@ -200,7 +202,7 @@ describe("ownerReach", () => {
       return presenceOf("live");
     };
     // When
-    const result = await ownerReach(presence, restoreList)([AGENT, "agent-2"]);
+    const result = (await ownerReach(presence, restoreList)([AGENT, "agent-2"])).reaches;
     // Then
     expect(result.map((reach) => reach.reachable)).toEqual(["unknown", "unknown"]);
   });
@@ -736,6 +738,84 @@ describe("sweepUnreachable", () => {
     // Then
     expect((await service.sweepUnreachable(byAgent)).relisted).toEqual([`${WS}/A1`]);
   });
+
+  /** Each write's setup, and which reach call of the sweep is that write's decisive (last, uncached) lookup. */
+  const writes = {
+    close: {
+      decisiveCall: 2,
+      setUp: async () => {
+        await service.callTool(AGENT, "ask_create", question);
+        courier.states.set(AGENT, "archived");
+        presence = async () => presenceOf("archived");
+      },
+    },
+    clear_undelivered: { decisiveCall: 2, setUp: () => heldDoneAsk() },
+    relist_undelivered: {
+      decisiveCall: 1,
+      setUp: async () => {
+        await heldDoneAsk();
+        await service.sweepUnreachable(reach());
+        presence = async () => presenceOf("live");
+      },
+    },
+    clear_orphaned: {
+      decisiveCall: 2,
+      setUp: async () => {
+        await heldDoneAsk();
+        await store.update(WS, "A1", { orphaned: true }, { touch: false });
+        presence = async () => presenceOf("live");
+      },
+    },
+  };
+  const appends = {
+    "a paused row for the owner": (dir: string) => jsonl(governorRow(AGENT, "paused", dir)),
+    "a half-written line": () => `{"agentId":"${AGENT}","event":"pau`,
+  };
+  /** The real reach, with `text` appended to the restore list right after its `call`-th answer returns. */
+  const appendingAfter = (call: number, text: string): ReachAll => {
+    const inner = reach();
+    const calls = { count: 0 };
+    return async (agentIds) => {
+      const answer = await inner(agentIds);
+      calls.count += 1;
+      if (calls.count === call) appendFileSync(restoreList, text);
+      return answer;
+    };
+  };
+
+  it.each(Object.keys(writes).flatMap((verb) => Object.keys(appends).map((append) => [verb, append] as [keyof typeof writes, keyof typeof appends])))(
+    "Given a sweep about to %s, When %s is appended to the restore list between the decisive lookup and the locked write, Then nothing is written and nothing is logged",
+    async (verb, append) => {
+      // Given
+      const { decisiveCall, setUp } = writes[verb];
+      await setUp();
+      const before = store.list();
+      const logged = log.length;
+      // When
+      const result = await service.sweepUnreachable(appendingAfter(decisiveCall, appends[append](dir)));
+      // Then
+      expect(result).toEqual({ closed: [], abandoned: [], relisted: [] });
+      expect(store.list()).toEqual(before);
+      expect(log).toHaveLength(logged);
+    },
+  );
+
+  it.each(Object.keys(writes) as (keyof typeof writes)[])(
+    "Given a sweep about to %s, When the restore list does not change between the decisive lookup and the locked write, Then the write happens and is logged once",
+    async (verb) => {
+      // Given
+      const { decisiveCall, setUp } = writes[verb];
+      await setUp();
+      const before = store.list();
+      const logged = log.length;
+      // When
+      await service.sweepUnreachable(appendingAfter(decisiveCall, ""));
+      // Then
+      expect(store.list()).not.toEqual(before);
+      expect(log.slice(logged)).toEqual([expect.objectContaining({ verb, workspaceId: WS, id: "A1", by: "asks-reachability-sweep" })]);
+      expect(log.slice(logged)[0]).not.toHaveProperty("error");
+    },
+  );
 });
 
 describe("timerTick", () => {

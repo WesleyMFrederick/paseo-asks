@@ -3,7 +3,7 @@ import { z } from "zod";
 import { ACTION_KINDS, ASK_KINDS, ASK_STATUSES, OPEN_STATUSES, type Ask, type CloseInputSchema, type ReassignInputSchema, type RelayInputSchema } from "../shared/asks";
 import { REFRESH } from "./nudge";
 import type { Delivery as OutboxDelivery, Outbox } from "./outbox";
-import type { Reach, ReachAll } from "./reachability";
+import type { Reach, ReachAll, ReachCheck } from "./reachability";
 import type { FlipLogEntry } from "./run-status";
 import type { AskStore, NewAsk } from "./store";
 
@@ -164,6 +164,14 @@ export class AskOwnerReachableError extends Error {
     super(`AskOwnerReachableError: ${detail}`);
   }
 }
+
+/** The restore list's bytes changed after a sweep write was decided; the write is skipped unlogged, for the next sweep. */
+class RestoreListChangedError extends Error {
+  override readonly name = "RestoreListChangedError";
+}
+
+/** One owner's reach and whether the restore list still holds the bytes it was judged against. */
+export type OwnerCheck = { reach: Reach; listUnchanged: () => boolean };
 
 /** No ask with that workspace and id. */
 export class AskNotFoundError extends Error {
@@ -417,9 +425,10 @@ export class AsksService {
    * Contract: the ask is closed only if, inside the store lock, it is still open with the owner that was looked up; an
    * answer or a reassign during the lookup wins (AskAlreadyClosedError, AskOwnerChangedError).
    * Contract: with `recheck` (the sweep), the owner's full reach is looked up last, right before the write (nothing but
-   * the store lock is awaited between them); a reachable or unknown owner refuses (AskOwnerReachableError).
+   * the store lock is awaited between them); a reachable or unknown owner refuses (AskOwnerReachableError). Inside the
+   * store lock the restore list must still hold the bytes that check judged; otherwise nothing is written or logged.
    */
-  async close({ workspaceId, id, reason, by }: z.output<typeof CloseInputSchema>, { recheck }: { recheck?: (agentId: string) => Promise<Reach> } = {}): Promise<{ ask: Ask }> {
+  async close({ workspaceId, id, reason, by }: z.output<typeof CloseInputSchema>, { recheck }: { recheck?: (agentId: string) => Promise<OwnerCheck> } = {}): Promise<{ ask: Ask }> {
     const base = { verb: "close" as const, workspaceId, id, by, reason };
     const before = this.store.get(workspaceId, id);
     const seen: { ownerState?: OwnerState } = {};
@@ -433,17 +442,22 @@ export class AsksService {
           throw new AskOwnerChangedError(`${workspaceId}/${id} moved from ${ask.ownerAgentId} to ${current.ownerAgentId} while its owner was looked up. Nothing was changed.`);
         }
       };
-      if (recheck) {
-        const now = await recheck(ask.ownerAgentId);
-        if (now.reachable !== false) {
-          const why = now.reachable === true ? "is reachable" : `has an unknown reach (${now.reason})`;
-          throw new AskOwnerReachableError(`${workspaceId}/${id} owner ${ask.ownerAgentId} ${why} on the last check before closing. Nothing was changed.`);
-        }
+      const check = recheck && (await recheck(ask.ownerAgentId));
+      if (check && check.reach.reachable !== false) {
+        const now = check.reach;
+        const why = now.reachable === true ? "is reachable" : `has an unknown reach (${now.reason})`;
+        throw new AskOwnerReachableError(`${workspaceId}/${id} owner ${ask.ownerAgentId} ${why} on the last check before closing. Nothing was changed.`);
       }
-      const closed = await this.store.update(workspaceId, id, { status: "done", outcome: { note: reason, by: "agent", at: new Date().toISOString() } }, { inLock: stillSame });
+      const inLock = (current: Ask) => {
+        stillSame(current);
+        if (check && !check.listUnchanged()) throw new RestoreListChangedError(`${workspaceId}/${id}: the restore list changed after its owner was judged. Nothing was changed.`);
+      };
+      const closed = await this.store.update(workspaceId, id, { status: "done", outcome: { note: reason, by: "agent", at: new Date().toISOString() } }, { inLock });
       this.log({ at: new Date().toISOString(), ...base, ownerAgentId: ask.ownerAgentId, ownerState: seen.ownerState, before: ask.status, after: closed.status });
       return { ask: closed };
     } catch (error) {
+      // Not a refusal: the sweep judges the ask again against the list as it is then.
+      if (error instanceof RestoreListChangedError) throw error;
       this.log({ at: new Date().toISOString(), ...base, ownerAgentId: before?.ownerAgentId, ownerState: seen.ownerState, before: before?.status, error: error instanceof Error ? error.message : String(error) });
       throw error;
     }
@@ -466,7 +480,9 @@ export class AsksService {
    * that whole call `unknown` (gone and live owners too), so nothing is written and no line is logged. A mark needs
    * every target unreachable, a relist one target reachable, a clear the current owner reachable (`unknown` never
    * counts); a `reach` that throws counts as `unknown` for every target of the call. Inside the store lock the write happens only
-   * if the ask is still closed and its record is exactly the one judged; otherwise it is skipped with no log line. One
+   * if the restore list still holds the bytes that decision's call judged (its `listUnchanged`: any append, even a torn
+   * one, or a list now unreadable skips it) and the ask is as judged (a close: still open with the same owner; a mark,
+   * relist or clear: still closed with exactly the judged record); otherwise it is skipped with no log line. One
    * `clear_undelivered` line (`abandoned`) or `relist_undelivered` line (`relisted`), with the record's message count,
    * or `clear_orphaned` line is written after the write is on disk; a failed log line is only reported on stderr, since
    * nothing was destroyed.
@@ -476,14 +492,20 @@ export class AsksService {
     reach: ReachAll,
     by = "asks-reachability-sweep",
   ): Promise<{ closed: string[]; abandoned: string[]; relisted: string[] }> {
-    const lookUp = (agentIds: readonly string[]): Promise<Reach[]> =>
-      reach(agentIds).catch((error) => agentIds.map((): Reach => ({ reachable: "unknown", reason: error instanceof Error ? error.message : String(error) })));
-    const lookUpOne = async (agentId: string): Promise<Reach> => (await lookUp([agentId]))[0]!;
+    const lookUp = (agentIds: readonly string[]): Promise<ReachCheck> =>
+      reach(agentIds).catch((error): ReachCheck => ({
+        reaches: agentIds.map((): Reach => ({ reachable: "unknown", reason: error instanceof Error ? error.message : String(error) })),
+        listUnchanged: () => false,
+      }));
+    const lookUpOne = async (agentId: string): Promise<OwnerCheck> => {
+      const { reaches, listUnchanged } = await lookUp([agentId]);
+      return { reach: reaches[0]!, listUnchanged };
+    };
     const looked = new Map<string, Promise<Reach>>();
     const reachOf = (agentId: string): Promise<Reach> => {
       const known = looked.get(agentId);
       if (known) return known;
-      const next = lookUpOne(agentId);
+      const next = lookUpOne(agentId).then((one) => one.reach);
       looked.set(agentId, next);
       return next;
     };
@@ -497,21 +519,28 @@ export class AsksService {
         await this.close({ workspaceId: ask.workspaceId, id: ask.id, reason, by }, { recheck: lookUpOne });
         closed.push(`${ask.workspaceId}/${ask.id}`);
       } catch {
-        // close() logged the refusal (a live or now reachable owner, or the ask closed or moved meanwhile).
+        // close() logged the refusal (a live or now reachable owner, or the ask closed or moved meanwhile), or skipped
+        // unlogged because the restore list changed after the last check.
       }
     }
 
     // An answer goes to the agent its outbox entry names (an ask can hold one to an owner it moved from).
     const targetsOf = (ask: Ask): string[] => [...new Set(ask.undelivered!.messages.map((message) => this.outbox.get(message.id)?.agentId ?? ask.ownerAgentId))];
-    /** Writes the judged ask's new record if it is unchanged under the lock, then logs; true when written. */
-    const rewrite = async (ask: Ask, patch: Pick<Ask, "undelivered" | "orphaned">, verb: "clear_undelivered" | "relist_undelivered" | "clear_orphaned", reason: string): Promise<boolean> => {
+    /** Writes the judged ask's new record if it and the restore list are unchanged under the lock, then logs; true when written. */
+    const rewrite = async (
+      ask: Ask,
+      patch: Pick<Ask, "undelivered" | "orphaned">,
+      verb: "clear_undelivered" | "relist_undelivered" | "clear_orphaned",
+      reason: string,
+      listUnchanged: () => boolean,
+    ): Promise<boolean> => {
       const record = ask.undelivered!;
       const base = { verb, workspaceId: ask.workspaceId, id: ask.id, by, ownerAgentId: ask.ownerAgentId, before: ask.status };
       const judged = JSON.stringify(record);
       const skipped = { now: false };
       const unchanged = (current: Ask) => {
-        // Reopened, delivered, newly held, marked or relisted since it was judged: left for the next sweep.
-        if (!OPEN_STATUSES.includes(current.status) && JSON.stringify(current.undelivered) === judged) return;
+        // Reopened, delivered, newly held, marked or relisted since it was judged, or the list changed: left for the next sweep.
+        if (!OPEN_STATUSES.includes(current.status) && JSON.stringify(current.undelivered) === judged && listUnchanged()) return;
         skipped.now = true;
         throw new Error("changed since it was judged");
       };
@@ -540,21 +569,22 @@ export class AsksService {
       const targets = targetsOf(ask);
       // Looked up fresh, never from this sweep's picks, in one call: only a confirmed reachable target relists the ask.
       const fresh = await lookUp(targets);
-      const back = targets.filter((_, index) => fresh[index]!.reachable === true);
+      const back = targets.filter((_, index) => fresh.reaches[index]!.reachable === true);
       if (!back.length) continue;
       const { abandoned: _mark, ...kept } = ask.undelivered!;
       const reason = back.map((agentId) => `owner ${agentId} can be reached again`).join("; ");
       // The card's "owner cannot be woken" flag is cleared only when it is the ask's current owner that came back.
       const orphan = back.includes(ask.ownerAgentId) ? { orphaned: undefined } : {};
-      if (await rewrite(ask, { undelivered: kept, ...orphan }, "relist_undelivered", reason)) relisted.push(`${ask.workspaceId}/${ask.id}`);
+      if (await rewrite(ask, { undelivered: kept, ...orphan }, "relist_undelivered", reason, fresh.listUnchanged)) relisted.push(`${ask.workspaceId}/${ask.id}`);
     }
 
     // A listed ask relisted by a former owner (or flagged while listed) keeps its flag until its current owner is reachable.
     for (const ask of this.store.list().filter((ask) => !OPEN_STATUSES.includes(ask.status) && ask.orphaned && ask.undelivered && !ask.undelivered.abandoned)) {
       if ((await reachOf(ask.ownerAgentId)).reachable !== true) continue;
       // Looked up again, uncached: a relist or a failed newer lookup must not be overruled by this sweep's earlier pick.
-      if ((await lookUpOne(ask.ownerAgentId)).reachable !== true) continue;
-      await rewrite(ask, { orphaned: undefined }, "clear_orphaned", `owner ${ask.ownerAgentId} can be reached again`);
+      const fresh = await lookUpOne(ask.ownerAgentId);
+      if (fresh.reach.reachable !== true) continue;
+      await rewrite(ask, { orphaned: undefined }, "clear_orphaned", `owner ${ask.ownerAgentId} can be reached again`, fresh.listUnchanged);
     }
 
     const abandoned: string[] = [];
@@ -564,11 +594,11 @@ export class AsksService {
       if (picked.some((target) => target.reachable !== false)) continue;
       // Looked up again, uncached and in one call, right before the mark: a pause may have written a usable row since the pick.
       const fresh = await lookUp(targets);
-      const reasons = fresh.flatMap((target, index) => (target.reachable === false ? [`owner ${targets[index]} can never be woken: ${target.reason}`] : []));
+      const reasons = fresh.reaches.flatMap((target, index) => (target.reachable === false ? [`owner ${targets[index]} can never be woken: ${target.reason}`] : []));
       if (reasons.length !== targets.length) continue;
       const reason = reasons.join("; ");
       const abandonedAt = { at: new Date().toISOString(), reason };
-      if (await rewrite(ask, { undelivered: { ...ask.undelivered!, abandoned: abandonedAt } }, "clear_undelivered", reason)) abandoned.push(`${ask.workspaceId}/${ask.id}`);
+      if (await rewrite(ask, { undelivered: { ...ask.undelivered!, abandoned: abandonedAt } }, "clear_undelivered", reason, fresh.listUnchanged)) abandoned.push(`${ask.workspaceId}/${ask.id}`);
     }
     return { closed, abandoned, relisted };
   }
