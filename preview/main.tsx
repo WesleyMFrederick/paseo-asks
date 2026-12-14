@@ -101,6 +101,11 @@ createRoot(document.getElementById("root")!).render(
     <View testID="phone-sheet-bounded" style={{ width: 390, height: 300, overflow: "hidden", backgroundColor: theme.colors.surface0 }}>
       <AgentAsks theme={theme} compact workspaceId="web" agentId="web" />
     </View>
+    {/* The #12088 desktop popover: a raw canvas bounded only by maxHeight 440 and overflow hidden, no scroll wrapper or
+        padding. Expanded, the main agent's A3 outgrows the cap and must scroll to Refresh asks (test:scroll). */}
+    <View testID="desktop-popover-bounded" style={{ minWidth: 280, maxWidth: 420, maxHeight: 440, overflow: "hidden", borderRadius: 12, borderWidth: 1, borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 }}>
+      <AgentAsks theme={theme} compact={false} workspaceId="api" agentId="main" onOpenWide={() => {}} />
+    </View>
     <Frame id="chat" title="Agent chat" width={620} height={700}>
       <View style={{ padding: 16, gap: 12, backgroundColor: theme.colors.surface0, flex: 1 }}>
         <AskCard

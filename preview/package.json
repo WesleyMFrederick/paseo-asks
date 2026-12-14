@@ -4,7 +4,8 @@
   "type": "module",
   "scripts": {
     "dev": "vite --port 5199 --strictPort",
-    "test:scroll": "node sheet-scroll.test.mjs"
+    "test:scroll": "node sheet-scroll.check.mjs",
+    "test:host": "node host/run.mjs"
   },
   "devDependencies": {
     "@tanstack/react-query": "^5.90.11",
