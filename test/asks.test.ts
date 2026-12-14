@@ -6,7 +6,7 @@ import { isWorking, Outbox, type AgentState, type Courier } from "../server/outb
 import { AskAlreadyClosedError, AskOwnerLiveError, AsksService, AskTargetNotLiveError, BACKGROUND_SKIP, instructions, type ActLogEntry, type AdminLogEntry, type OwnerState } from "../server/service";
 import { AskStore } from "../server/store";
 import { RunStatus } from "../server/run-status";
-import { AskSchema, firstExpanded, latestRelays, OPEN_STATUSES, pillLabel, visibleActions, type Ask } from "../shared/asks";
+import { AskSchema, firstExpanded, latestRelays, OPEN_STATUSES, pillLabel, readerAsks, visibleActions, type Ask } from "../shared/asks";
 
 class FakeCourier implements Courier {
   states = new Map<string, AgentState>();
@@ -993,5 +993,14 @@ describe("composer pill label", () => {
     const label = pillLabel(asks, AGENT);
     // Then
     expect(label).toBe("Asks · 2 · 1 in progress");
+  });
+
+  it("Given a fresh explainer with no owned or relayed asks, When its pill is built, Then it lists and counts the ask it was opened to discuss", () => {
+    // Given
+    const discussed = { ownerAgentId: "someone-else", status: "open" as const, discussionAgentId: AGENT };
+    const asks = [discussed, ask("someone-else", "open")];
+    // When / Then
+    expect(readerAsks(asks, AGENT)).toEqual([discussed]);
+    expect(pillLabel(asks, AGENT)).toBe("Asks · 1");
   });
 });

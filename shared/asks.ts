@@ -105,13 +105,15 @@ export function visibleActions(ask: Pick<Ask, "status" | "autoStatus" | "actions
   return ask.actions.filter((action) => ask.status === "open" || (ask.status === "in_progress" && ask.autoStatus === true) || action.kind !== "send");
 }
 
-/** The asks an agent's composer pill counts and its popover lists: the ones it owns plus the ones relayed to it. */
-export function readerAsks<T extends Pick<Ask, "ownerAgentId" | "relayedTo">>(asks: readonly T[], agentId: string): T[] {
-  return asks.filter((ask) => ask.ownerAgentId === agentId || ask.relayedTo?.some((entry) => entry.agentId === agentId));
+/** The asks an agent's composer pill counts and its popover lists: the ones it owns, the ones relayed to it, and the one it was opened to discuss. */
+export function readerAsks<T extends Pick<Ask, "ownerAgentId" | "relayedTo" | "discussionAgentId">>(asks: readonly T[], agentId: string): T[] {
+  return asks.filter(
+    (ask) => ask.ownerAgentId === agentId || ask.discussionAgentId === agentId || ask.relayedTo?.some((entry) => entry.agentId === agentId),
+  );
 }
 
-/** The composer pill's face: the same asks its popover lists (this agent's own and relayed open and in-progress ones). */
-export function pillLabel(asks: readonly Pick<Ask, "ownerAgentId" | "status" | "relayedTo">[], agentId: string): string {
+/** The composer pill's face: the same asks its popover lists (this agent's own, relayed and discussed open and in-progress ones). */
+export function pillLabel(asks: readonly Pick<Ask, "ownerAgentId" | "status" | "relayedTo" | "discussionAgentId">[], agentId: string): string {
   const mine = readerAsks(asks, agentId);
   const open = mine.filter((ask) => ask.status === "open").length;
   const working = mine.filter((ask) => ask.status === "in_progress").length;
