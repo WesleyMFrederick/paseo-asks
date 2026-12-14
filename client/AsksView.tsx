@@ -10,12 +10,16 @@ import { MoreMenu, type MenuEntry } from "./menu";
 import type { OpenAgent } from "./navigation";
 import {
   actOnAsk,
+  canAnswer,
   discussAsk,
   discussionTitle,
+  firstExpanded,
   listAsks,
   locateAsk,
   prPreviewOf,
+  readerAsks,
   refreshAsks,
+  visibleActions,
   type Action,
   type Ask,
   type Deployment,
@@ -23,7 +27,7 @@ import {
 } from "../shared/asks";
 import { displaySettings } from "../shared/settings";
 import type { AskCard as AskCardData } from "../shared/timeline";
-import { Markdown } from "@getpaseo/plugin/client/ui";
+import { Markdown, ScrollView as SheetScrollView } from "@getpaseo/plugin/client/ui";
 import { OpenPrContext } from "./inbox";
 import { openLink } from "./open-link";
 import { askQueue, type QueueFilter } from "./queue";
@@ -300,18 +304,20 @@ function StatusSections({
   );
 }
 
-/** The workspace's asks, this agent's first, and a Refresh that asks this agent to bring its own up to date, for the composer pill's side panel. */
+/** This agent's own and relayed asks, newest relay expanded first, for the composer pill's side panel. */
 export function AgentAsks(props: {
   theme: PluginTheme;
   compact: boolean;
   workspaceId: string;
   agentId: string;
   openAgent?: OpenAgent;
+  onOpenWide?: () => void;
 }) {
-  const { theme, compact, workspaceId, agentId, openAgent } = props;
+  const { theme, compact, workspaceId, agentId, openAgent, onOpenWide } = props;
   const styles = useMemo(() => makeStyles(theme, compact), [theme, compact]);
-  const asks = useAsks(workspaceId);
-  const [expanded, setExpanded] = useState<string | null>(null);
+  // Every workspace: relayed asks can live in another one.
+  const asks = useAsks();
+  const [toggled, setToggled] = useState<ReadonlySet<string> | null>(null);
   const refresh = useRpc(refreshAsks);
   const toast = useToast();
   const mutation = useMutation({
@@ -328,39 +334,54 @@ export function AgentAsks(props: {
   if (asks.isPending) return <Message styles={styles} text="Loading asks…" />;
   if (asks.isError)
     return <Message styles={styles} text={`Could not load asks: ${asks.error.message}`} danger />;
-  // This agent's asks first, the one it discusses included.
-  const own = (ask: Ask) => (ask.ownerAgentId === agentId || ask.discussionAgentId === agentId ? 0 : 1);
-  const ordered = [...asks.data.asks].sort((a, b) => own(a) - own(b));
+  const readable = readerAsks(asks.data.composerAsks ?? asks.data.asks, agentId);
+  const initialExpanded = firstExpanded(readable, agentId, asks.data.latestRelays?.[agentId]);
+  const expanded = toggled ?? new Set(initialExpanded);
+  // The newest relay leads its section, in the order the reply pointed at its asks.
+  const listed = [
+    ...initialExpanded.flatMap((key) => readable.filter((ask) => `${ask.workspaceId}/${ask.id}` === key)),
+    ...readable.filter((ask) => !initialExpanded.includes(`${ask.workspaceId}/${ask.id}`)),
+  ];
+  const names = asks.data.workspaceNames;
   return (
-    <View style={styles.popover}>
-      {ordered.length === 0 && <Text style={styles.muted}>No open asks in this workspace.</Text>}
-      <StatusSections
-        asks={ordered}
-        styles={styles}
-        renderRow={(ask) => (
-          <AskRow
-            key={`${ask.workspaceId}/${ask.id}`}
-            ask={ask}
-            styles={styles}
-            theme={theme}
-            expanded={expanded === `${ask.workspaceId}/${ask.id}`}
-            onToggle={() => {
-              const key = `${ask.workspaceId}/${ask.id}`;
-              setExpanded(expanded === key ? null : key);
-            }}
-            openAgent={openAgent}
-            viewingAgentId={agentId}
-          />
-        )}
-      />
-      <View style={styles.buttons}>
-        <Button
+    <View style={styles.sheetFrame}>
+      <SheetScrollView style={styles.sheetScroll} contentContainerStyle={styles.sheetContent} keyboardShouldPersistTaps="handled">
+        {listed.length === 0 && <Text style={styles.muted}>This agent has no open asks.</Text>}
+        <StatusSections
+          asks={listed}
           styles={styles}
-          label={mutation.isPending ? "Asking…" : "Refresh asks"}
-          disabled={mutation.isPending}
-          onPress={() => mutation.mutate()}
+          renderRow={(ask) => {
+            const key = `${ask.workspaceId}/${ask.id}`;
+            return (
+              <AskRow
+                key={key}
+                ask={ask}
+                styles={styles}
+                theme={theme}
+                place={ask.workspaceId === workspaceId ? undefined : (names?.[ask.workspaceId] ?? ask.workspaceId)}
+                expanded={expanded.has(key)}
+                onToggle={() => {
+                  const next = new Set(expanded);
+                  if (next.has(key)) next.delete(key);
+                  else next.add(key);
+                  setToggled(next);
+                }}
+                openAgent={openAgent}
+                viewingAgentId={agentId}
+              />
+            );
+          }}
         />
-      </View>
+        <View style={styles.buttons}>
+          <Button
+            styles={styles}
+            label={mutation.isPending ? "Asking…" : "Refresh asks"}
+            disabled={mutation.isPending}
+            onPress={() => mutation.mutate()}
+          />
+          {onOpenWide && <Button styles={styles} label="Open wide" onPress={onOpenWide} />}
+        </View>
+      </SheetScrollView>
     </View>
   );
 }
@@ -553,15 +574,18 @@ function AskRow(props: {
   styles: Styles;
   theme: PluginTheme;
   expanded: boolean;
+  /** Workspace name shown above the row; absent for asks in the current workspace. */
+  place?: string;
   onToggle(): void;
   openAgent?: OpenAgent;
   /** The agent whose chat this is shown in, so "Show in chat" does not point at itself. */
   viewingAgentId?: string;
   foldBody?: boolean;
 }) {
-  const { ask, styles, theme, expanded } = props;
+  const { ask, styles, theme, expanded, place } = props;
   return (
     <View style={[styles.card, expanded && styles.cardExpanded]}>
+      {place && <Text style={styles.place}>{place}</Text>}
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={`${ask.id}: ${ask.title}`}
@@ -570,9 +594,8 @@ function AskRow(props: {
       >
         <Icon name={KIND_ICONS[ask.kind]} size={16} color={theme.colors.foregroundMuted} />
         <Text style={styles.id}>{ask.id}</Text>
-        <Text style={styles.title} numberOfLines={expanded ? undefined : 1}>
-          {ask.title}
-        </Text>
+        {/* The title wraps rather than truncating: a collapsed row stays readable at any width. */}
+        <Text style={styles.title}>{ask.title}</Text>
         {ask.pr && <PrBadge pr={ask.pr} styles={styles} />}
         {ask.orphaned && <Text style={styles.orphaned}>orphaned</Text>}
         <Text style={styles.age}>{age(ask.updatedAt)}</Text>
@@ -611,12 +634,12 @@ function AskDetail({
   const mutation = useMutation({
     mutationFn: (input: { verb: "action" | "done" | "drop" | "reply"; actionId?: string }) =>
       act({ workspaceId: ask.workspaceId, id: ask.id, note, ...input }),
-    onSuccess: ({ notified }) => {
+    onSuccess: ({ delivery }, { verb }) => {
       setNote("");
-      if (!notified)
-        toast.show(`${ask.id} closed; its agent is gone, so nobody was told.`, {
-          variant: "warning",
-        });
+      const what = verb === "drop" ? "Dropped" : verb === "done" ? "Closed" : "Sent";
+      if (delivery === "sent") toast.show(`${what} ${ask.id}. Its agent has been told.`);
+      if (delivery === "queued") toast.show(`${what} ${ask.id}. Its agent is mid-turn and will be told when the turn ends.`);
+      if (delivery === "nobody") toast.show(`${what} ${ask.id}; its agent is gone, so nobody was told.`, { variant: "warning" });
       void queryClient.invalidateQueries({ queryKey: ["asks"] });
       asksChanged();
     },
@@ -649,13 +672,13 @@ function AskDetail({
     if (!busy && note.trim()) mutation.mutate({ verb: "reply" });
   };
 
-  const closed = ask.status === "done" || ask.status === "dropped";
+  const closed = !canAnswer(ask);
   const menuItems: MenuEntry[] = [
     ...(closed
       ? []
       : [{ id: "done", label: "Mark done", icon: "CircleCheck", onSelect: () => mutation.mutate({ verb: "done" }) }]),
     // An ask you already answered has nothing left to settle: only its live discussion reopens.
-    ...(ask.orphaned || !(ask.status === "open" || ask.discussionAgentId)
+    ...(ask.orphaned || !(ask.status === "open" || (ask.status === "in_progress" && ask.autoStatus === true) || ask.discussionAgentId)
       ? []
       : [
           {
@@ -682,7 +705,7 @@ function AskDetail({
         ]),
   ];
   const menu = menuItems.length > 0 && <MoreMenu items={menuItems} disabled={busy} styles={styles} />;
-  const actions = ask.status === "open" ? ask.actions : [];
+  const actions = visibleActions(ask);
 
   return (
     <View style={styles.detail}>
@@ -743,7 +766,7 @@ function AskDetail({
           {menu}
         </View>
       )}
-      <View style={styles.replyRow}>
+      {!closed && <View style={styles.replyRow}>
         <View style={styles.replyField}>
           <TextInput
             value={note}
@@ -778,7 +801,8 @@ function AskDetail({
           ) : null}
         </View>
         {actions.length === 0 && menu}
-      </View>
+      </View>}
+      {closed && actions.length === 0 && menu}
     </View>
   );
 }
@@ -944,6 +968,12 @@ function makeStyles(theme: PluginTheme, compact: boolean) {
   return {
     screen: { flex: 1, backgroundColor: colors.surface0 },
     content: { padding: compact ? 12 : 16, gap: 16 },
+    // Composer-pill popover (upstream Paseo #12088): a flex-filling scroller in a `flex: 1, minHeight: 0` frame. The
+    // host sizes the sheet to its content up to the cap and owns the bottom safe-area inset; a scroller that hugs its
+    // content instead makes the host keep its first height, so an expanded ask grew past the cap instead of scrolling.
+    sheetFrame: { flex: 1, minHeight: 0 },
+    sheetScroll: { flex: 1 },
+    sheetContent: { padding: compact ? 12 : 16, gap: 8 },
     queueContent: { paddingHorizontal: compact ? 12 : 32, paddingVertical: compact ? 16 : 24 },
     queueWidth: { width: "100%" as const, maxWidth: 960, alignSelf: "center" as const },
     filters: { flexDirection: "row" as const, flexWrap: "wrap" as const, gap: 4 },
@@ -1002,8 +1032,6 @@ function makeStyles(theme: PluginTheme, compact: boolean) {
     },
     queueEmpty: { flexDirection: "row" as const, gap: 12, paddingVertical: 24 },
     queueEmptyText: { color: colors.foregroundMuted, fontSize: 14, lineHeight: 21, flex: 1 },
-    // The host popover already pads, scrolls and caps the size (420×440); sizing it here again clips it.
-    popover: { gap: 8 },
     inline: { gap: 6, paddingVertical: 4 },
     group: { gap: 12 },
     section: { gap: 6 },
@@ -1016,12 +1044,8 @@ function makeStyles(theme: PluginTheme, compact: boolean) {
       backgroundColor: colors.surface1,
     },
     cardExpanded: { borderColor: colors.accent },
-    row: {
-      flexDirection: "row" as const,
-      alignItems: "center" as const,
-      gap: 8,
-      padding: compact ? 12 : 10,
-    },
+    place: { color: colors.foregroundMuted, fontSize: 11, paddingHorizontal: compact ? 12 : 10, paddingTop: 8 },
+    row: { flexDirection: "row" as const, alignItems: "center" as const, gap: 8, padding: compact ? 12 : 10 },
     id: { color: colors.foregroundMuted, fontSize: 12, fontVariant: ["tabular-nums" as const] },
     title: { color: colors.foreground, flex: 1, fontSize: 14 },
     age: { color: colors.foregroundMuted, fontSize: 12 },

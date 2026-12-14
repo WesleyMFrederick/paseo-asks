@@ -18,7 +18,7 @@ import { inboxReview, OpenPrContext } from "./client/inbox";
 import { AgentAsks, AskCard, AsksView, POLL_MS, useAsks, WorkspaceAskEntry } from "./client/AsksView";
 import { SettingsScreen } from "./client/SettingsScreen";
 import { observeSnoozedWorkspaces, snoozedWorkspaceIds, useSnoozedWorkspaceIds } from "./client/snoozed";
-import { listAsks, waitingByWorkspace, waitingCount, workspaceAsks } from "./shared/asks";
+import { listAsks, pillLabel, readerAsks, waitingCount, workspaceAsks, type Ask } from "./shared/asks";
 import { createWorkspaceSummaries, type SummaryEntryProps } from "./client/summary";
 import { ASKS_MESSAGE, AsksMessageSchema, parseAsksMessage, type AsksMessage as AsksMessageData } from "./shared/messages";
 import { ASK_CARD, AskCardSchema, askCardFor, type AskCard as AskCardData } from "./shared/timeline";
@@ -120,8 +120,8 @@ function TimelineMessage({ theme, item }: PluginTimelineItemProps<AsksMessageDat
   return <AsksMessage theme={theme} {...item.data} />;
 }
 
-function PillPopover(props: PluginButtonContentProps) {
-  const { theme, layout, workspaceId, close, ...context } = props;
+function PillPopover(props: PluginButtonContentProps & { onOpenWide?: () => void }) {
+  const { theme, layout, workspaceId, close, onOpenWide, ...context } = props;
   if (context.context !== "agent") return null;
   const open = agentOpener(props);
   const openAgent: OpenAgent | undefined = open
@@ -139,28 +139,37 @@ function PillPopover(props: PluginButtonContentProps) {
     : undefined;
   return (
     <OpenPrContext.Provider value={openPr}>
-      <AgentAsks theme={theme} compact={layout.compact} workspaceId={workspaceId} agentId={context.agentId} openAgent={openAgent} />
+      <AgentAsks theme={theme} compact={layout.compact} workspaceId={workspaceId} agentId={context.agentId} openAgent={openAgent} onOpenWide={onOpenWide} />
     </OpenPrContext.Provider>
   );
 }
 
-// Older hosts ignore the presentation hint and keep their existing popover.
-const asksPopover: Extract<PluginButtonBehavior, { kind: "popover" }> & { presentation: "side-panel" } = {
-  kind: "popover",
-  presentation: "side-panel",
-  Content: PillPopover,
-};
-
-/** The pill's face: how many asks in its workspace wait on you, hidden while none do. */
-function pillFace(count: number): { label: string; visible: boolean } {
-  return { label: String(count), visible: count > 0 };
+/** Counts the same own and relayed asks the agent's pill lists, including in-progress work. */
+function pillFace(asks: readonly Ask[], agentId: string): { label: string; visible: boolean } {
+  return {
+    label: pillLabel(asks, agentId),
+    visible: readerAsks(asks, agentId).some((ask) => ask.status === "open" || ask.status === "in_progress"),
+  };
 }
 
-/** A composer pill per agent whose workspace has asks waiting on you; pressing it shows them and a Refresh. */
+/** A composer pill per agent with own or relayed asks; pressing it shows them and a Refresh. */
 function contributePills(client: PluginClientContext): () => void {
   const pills = new Map<string, { workspaceId: string; pill: PluginButtonRegistration }>();
   const summaries = createWorkspaceSummaries(client, OverviewAskEntry);
   const lifetime = new AbortController();
+  // Older hosts ignore the side-panel hint; Open wide escapes their capped popover.
+  const asksPopover: Extract<PluginButtonBehavior, { kind: "popover" }> & { presentation: "side-panel" } = {
+    kind: "popover",
+    presentation: "side-panel",
+    Content(props) {
+      if (props.context !== "agent") return null;
+      const openWide = () => {
+        props.close();
+        client.openPanel("asks", { workspaceId: props.workspaceId, agentId: props.agentId });
+      };
+      return <PillPopover {...props} onOpenWide={props.layout.compact ? undefined : openWide} />;
+    },
+  };
 
   const register = (agent: { id: string; workspaceId?: string | null }) => {
     if (lifetime.signal.aborted || !agent.workspaceId || pills.has(agent.id)) return;
@@ -171,7 +180,7 @@ function contributePills(client: PluginClientContext): () => void {
         id: "asks",
         workspaceId,
         agentId,
-        button: { title: "Asks", icon: "MessageCircleQuestionMark", ...pillFace(0), behavior: asksPopover },
+        button: { title: "Asks", icon: "MessageCircleQuestionMark", ...pillFace([], agentId), behavior: asksPopover },
       }),
     });
   };
@@ -182,10 +191,9 @@ function contributePills(client: PluginClientContext): () => void {
 
   const refreshCounts = async () => {
     // Closed asks too: a workspace that ever had an ask reports "Nothing waiting" rather than nothing.
-    const { asks } = await client.rpc(listAsks, { includeClosed: true });
-    const waiting = waitingByWorkspace(asks);
-    for (const { workspaceId, pill } of pills.values()) {
-      pill.update(pillFace(waiting.get(workspaceId)?.count ?? 0));
+    const { asks, composerAsks } = await client.rpc(listAsks, { includeClosed: true });
+    for (const [agentId, { pill }] of pills) {
+      pill.update(pillFace(composerAsks ?? asks, agentId));
     }
     // Every workspace with asks, even one whose agents are gone, plus ones already reported, so a count drops to 0.
     const summary = workspaceAsks(asks, snoozedWorkspaceIds());

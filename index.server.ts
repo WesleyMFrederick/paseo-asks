@@ -1,24 +1,28 @@
+import { appendFileSync } from "node:fs";
+import { join } from "node:path";
 import type { PaseoApi } from "@getpaseo/client";
-import { latestTurn, type PluginServerContext } from "@getpaseo/plugin/server";
-import { actOnAsk, discussAsk, listAsks, locateAsk, OPEN_STATUSES, oldestFirst, refreshAsks, showsIn } from "./shared/asks";
+import type { PluginServerContext } from "@getpaseo/plugin/server";
+import { actOnAsk, CloseInputSchema, discussAsk, latestRelays, listAsks, locateAsk, OPEN_STATUSES, oldestFirst, ReassignInputSchema, refreshAsks, RelayInputSchema, showsIn } from "./shared/asks";
 import { AgentDirectory, pickCaller } from "./server/agents";
 import { installBridge } from "./server/bridge";
 import { Discussions } from "./server/discuss";
 import { Gh, ghExec } from "./server/gh";
 import { findGh, ghFetcher } from "./server/github";
+import { latestTurn } from "./server/host-sdk";
 import { LastOutputs } from "./server/last-output";
 import { listen } from "./server/listener";
 import { findAskCall } from "./server/locate";
-import { CLASSIFIER_PROMPT, NUDGE, paseoClassifier, shouldNudge } from "./server/nudge";
+import { NUDGE, shouldNudge } from "./server/nudge";
 import { isWorking, Outbox, type Courier } from "./server/outbox";
 import { checkFilePaths, diskPathEnv } from "./server/file-paths";
 import { dataDir } from "./server/paths";
 import { isAsksPermission } from "./server/permissions";
-import { AsksService, instructions, TOOLS } from "./server/service";
+import { RunStatus, type FlipLogEntry } from "./server/run-status";
+import { AsksService, instructions, TOOLS, type OwnerState } from "./server/service";
 import { AskStore } from "./server/store";
 import { attentionForOpenAsks } from "./server/schedule-attention";
 import { PrWatcher } from "./server/watcher";
-import { activeWorkspaces, isBackground } from "./server/workspaces";
+import { activeWorkspaces, asksForSurfaces, isBackground } from "./server/workspaces";
 import { displaySettings, reviewSettings } from "./shared/settings";
 
 const FLUSH_EVERY_MS = 20_000;
@@ -67,9 +71,7 @@ export default function contribute(server: PluginServerContext) {
       const handle = requirePaseo().agents.ref(agentId);
       const found = await handle.refresh();
       if (!found || handle.archivedAt) return "gone";
-      if (handle.status !== "running" && handle.status !== "initializing") return "idle";
-      // COMPAT(supportsSteering): hosts before fullstackhouse/paseo#115 omit it; those wait for the turn to end.
-      return handle.capabilities?.supportsSteering ? "steerable" : "running";
+      return handle.status === "running" || handle.status === "initializing" ? "running" : "idle";
     },
     async send(agentId, text, messageId) {
       await requirePaseo()
@@ -88,6 +90,20 @@ export default function contribute(server: PluginServerContext) {
       await store.update(workspaceId, ask.id, reason === "gone" ? { orphaned: true, status: "open" } : { status: "open" });
     }
   });
+  // Every human action on an ask, and every admin reassign/close, applied or refused, one JSON line each.
+  const actLog = join(dir, "act-log.jsonl");
+  // Every automatic open/in_progress flip, one JSON line each.
+  const flipLog = join(dir, "status-flip-log.jsonl");
+  const logFlip = (entry: FlipLogEntry) => appendFileSync(flipLog, `${JSON.stringify(entry)}\n`);
+  const runStatus = new RunStatus(store, logFlip);
+  // Admin moves and closes: "closed" (session ended) is told apart from "gone" (unknown or archived).
+  const ownerState = async (agentId: string): Promise<OwnerState> => {
+    const handle = requirePaseo().agents.ref(agentId);
+    const found = await handle.refresh();
+    if (!found || handle.archivedAt) return "gone";
+    if (handle.status === "closed") return "closed";
+    return handle.status === "running" || handle.status === "initializing" ? "running" : "idle";
+  };
   const service = new AsksService(
     store,
     outbox,
@@ -99,6 +115,9 @@ export default function contribute(server: PluginServerContext) {
       const workspace = paseo ? await paseo.workspaces.ref(workspaceId).refresh() : null;
       return workspace?.workspaceDirectory ? checkFilePaths(body, workspace.workspaceDirectory, diskPathEnv) : { body, notes: [] };
     },
+    (entry) => appendFileSync(actLog, `${JSON.stringify(entry)}\n`),
+    ownerState,
+    logFlip,
   );
   const lastOutputs = new LastOutputs(dir);
   const ghPath = findGh();
@@ -108,13 +127,9 @@ export default function contribute(server: PluginServerContext) {
   const watcher = ghPath
     ? new PrWatcher(store, service, ghFetcher(new Gh(ghExec(ghPath))), actOnReviewChanges, liveWorkspaces)
     : null;
-  // Short-lived classifier agents the plugin starts itself; its hooks leave them alone.
-  const helpers = new Set<string>();
-  const classifierFor = paseoClassifier(requirePaseo, helpers);
 
   server.before("agent.create", ({ request }, { paseo: api }) => {
     capture(api);
-    if (request.config.systemPrompt === CLASSIFIER_PROMPT) return request;
     return {
       ...request,
       config: { ...request.config, mcpServers: { ...request.config.mcpServers, asks: mcp } },
@@ -122,18 +137,22 @@ export default function contribute(server: PluginServerContext) {
   });
   server.before("agent.session_open", ({ request }, { paseo: api }) => {
     capture(api);
-    if (request.workspaceId && !helpers.has(request.agentId))
+    if (request.workspaceId)
       agents.remember(request.agentId, request.workspaceId);
   });
   server.on("agent.created", ({ agent }, { paseo: api }) => {
     capture(api);
-    if (agent.workspaceId && !helpers.has(agent.id)) agents.remember(agent.id, agent.workspaceId);
+    if (agent.workspaceId) agents.remember(agent.id, agent.workspaceId);
   });
-  server.on("agent.turn_ended", async ({ agent, outcome }, { paseo: api }) => {
+  server.on("agent.turn_started", async ({ agent }, { paseo: api }) => {
     capture(api);
-    if (helpers.has(agent.id)) return;
+    await runStatus.turnStarted(agent.id).catch((error) => console.error("[asks] turn_started status flip failed", error));
+  });
+  server.on("agent.turn_ended", async ({ agent, outcome, timeline: legacyTimeline }, { paseo: api }) => {
+    capture(api);
+    await runStatus.turnEnded(agent.id).catch((error) => console.error("[asks] turn_ended status flip failed", error));
     void outbox.flush(agent.id);
-    const timeline = await latestTurn(api.agents.ref(agent.id).timeline);
+    const timeline = await latestTurn(api.agents.ref(agent.id).timeline, legacyTimeline);
     lastOutputs.record(agent.id, timeline);
     // Agents sometimes ask in chat and skip ask_create; one reminder per such turn. A read-only side chat (a
     // discussion in the ask's own workspace) talks to the human directly and could not carry out an ask of its own.
@@ -145,14 +164,15 @@ export default function contribute(server: PluginServerContext) {
       .remindStuck(agent.id, workspaceId)
       .then(() => outbox.flush(agent.id))
       .catch(() => {});
-    const openIds = service.openAskIds(agent.id, workspaceId);
-    void shouldNudge(timeline, (id) => openIds.has(id), classifierFor(agent.id))
+    const openAsks = [...store.list(workspaceId), ...service.discussing(agent.id)]
+      .filter((ask) => OPEN_STATUSES.includes(ask.status));
+    const openIds = new Set(openAsks.map((ask) => ask.id));
+    void shouldNudge(timeline, (id) => openIds.has(id), openAsks)
       .then(async (nudge) => {
-        // The classifier takes a few seconds. If the human has moved on, steer the reminder into the new
-        // turn; only an agent that can't take a steer is left alone.
+        // The turn may have restarted while its history was being fetched.
         if (!nudge) return;
         const state = await courier.state(agent.id);
-        if (state === "running" || state === "gone") return;
+        if (isWorking(state) || state === "gone") return;
         service.message(agent.id, workspaceId, NUDGE);
         await outbox.flush(agent.id);
       })
@@ -162,14 +182,6 @@ export default function contribute(server: PluginServerContext) {
   // tools only touch asks, so answer those prompts here instead of interrupting the human.
   server.on("agent.permission_requested", async ({ agent, request }, { paseo: api }) => {
     capture(api);
-    // A classifier only needs to answer; never let it put a prompt in front of the human.
-    if (helpers.has(agent.id)) {
-      await api.agents.ref(agent.id).respondToPermission({
-        requestId: request.id,
-        response: { behavior: "deny", message: "Answer without tools." },
-      });
-      return;
-    }
     if (!isAsksPermission(request)) return;
     await api.agents
       .ref(agent.id)
@@ -184,7 +196,7 @@ export default function contribute(server: PluginServerContext) {
       if (!attention || request.attention) return;
       const name = request.schedule.name ?? "Scheduled run";
       void api.notifications
-        .send({
+        ?.send({
           title: `${name} needs you`,
           body: attention.message ?? "",
           open: { agentId: request.agent.id },
@@ -206,15 +218,22 @@ export default function contribute(server: PluginServerContext) {
   server.handle(listAsks, async ({ workspaceId, includeClosed }, { paseo: api }) => {
     capture(api);
     // A workspace also lists the ask it explains, with its buttons, so the human answers it there.
-    const asks = (workspaceId ? store.list().filter((ask) => showsIn(ask, workspaceId)) : store.list())
-      .filter((ask) => includeClosed || OPEN_STATUSES.includes(ask.status));
+    const all = workspaceId ? store.list().filter((ask) => showsIn(ask, workspaceId)) : store.list();
+    const latest = latestRelays(all);
+    const asks = all.filter((ask) => includeClosed || OPEN_STATUSES.includes(ask.status));
     asks.sort(oldestFirst);
-    if (workspaceId) return { asks };
+    if (workspaceId) return { asks, latestRelays: latest };
     // The global screen has no workspace context, so client state hooks can't resolve names there.
     // Background and archived asks remain available by workspace, but stay out of the global queue.
-    const live = await activeWorkspaces(api);
+    const live = await activeWorkspaces(api).catch((error: unknown) => {
+      // A failed lookup keeps the saved asks and their buttons, without workspace names.
+      console.error("[asks] workspace lookup failed; listing saved asks without names:", error);
+      return null;
+    });
+    if (!live) return { asks, composerAsks: asks, latestRelays: latest };
     return {
-      asks: asks.filter((ask) => live.has(ask.workspaceId)),
+      ...asksForSurfaces(asks, live),
+      latestRelays: latest,
       workspaceNames: Object.fromEntries(live),
     };
   });
@@ -271,9 +290,18 @@ export default function contribute(server: PluginServerContext) {
       const { workspaceId, id, note } = discussAsk.input.parse(input);
       return startDiscussion(requirePaseo(), workspaceId, id, note);
     },
+    // The harness, at turn end: the asks a reply's pointer lines named, so the reader's pill lists them.
+    "/relay": async (input) => service.relay(RelayInputSchema.parse(input)),
+    // Move an open ask whose owner is closed to a live agent; refused while the owner is running or idle.
+    "/reassign": async (input) => service.reassign(ReassignInputSchema.parse(input)),
+    // Mark done an open ask whose owner is closed; refused while the owner is running or idle.
+    "/close": async (input) => service.close(CloseInputSchema.parse(input)),
   });
   const timer = setInterval(() => {
     if (paseo && outbox.pending().length) void outbox.flush();
+    if (paseo) void runStatus
+      .reconcile(async (agentId) => isWorking(await courier.state(agentId)) ? "running" : "idle")
+      .catch((error) => console.error("[asks] status reconcile failed", error));
   }, FLUSH_EVERY_MS);
 
   const prTimer = setInterval(() => void watcher?.refresh(), PR_EVERY_MS);

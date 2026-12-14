@@ -48,6 +48,14 @@ export const PrStateSchema = z.object({
 });
 export type PrState = z.infer<typeof PrStateSchema>;
 
+const RelayStampSchema = z.object({
+  agentId: z.string(),
+  at: z.string(),
+  batch: z.string().optional(),
+  index: z.number().int().nonnegative().optional(),
+});
+type RelayStamp = z.infer<typeof RelayStampSchema>;
+
 export const AskSchema = z.object({
   id: z.string(),
   workspaceId: z.string(),
@@ -61,6 +69,8 @@ export const AskSchema = z.object({
   outcome: OutcomeSchema.optional(),
   /** The owning agent is gone; nobody will hear about a resolution. */
   orphaned: z.boolean().optional(),
+  /** The plugin set in_progress while the owner runs; human sends and explicit in_progress clear it. */
+  autoStatus: z.boolean().optional(),
   /** Tell the owner when the linked PR changes (merged, closed, checks, review). */
   subscribe: z.boolean().optional(),
   /** Raised by the plugin for requested changes the human holds back; its PR is not polled for it. */
@@ -71,6 +81,8 @@ export const AskSchema = z.object({
   remindedAt: z.string().optional(),
   /** The agent the human talks this ask through with; it may resolve or update the ask from its own workspace. */
   discussionAgentId: z.string().optional(),
+  /** Agents whose chat pointed at this ask; one latest entry per reader, with a shared identity for each relay request. */
+  relayedTo: z.array(RelayStampSchema).optional(),
   /** The explainer's own workspace. Unset for a side chat in the ask's workspace (the fallback, and asks from before). */
   discussionWorkspaceId: z.string().optional(),
   /** callKey() of the latest agent call on this ask; its chat card stays live, older ones show their own snapshot. */
@@ -81,6 +93,69 @@ export const AskSchema = z.object({
 export type Ask = z.infer<typeof AskSchema>;
 
 export const OPEN_STATUSES: readonly Ask["status"][] = ["open", "in_progress"];
+
+/** Closed cards are read-only: no reply field or answer buttons. */
+export function canAnswer(ask: Pick<Ask, "status">): boolean {
+  return OPEN_STATUSES.includes(ask.status);
+}
+
+/** Actions available in an expanded ask card. */
+export function visibleActions(ask: Pick<Ask, "status" | "autoStatus" | "actions">): Action[] {
+  if (!canAnswer(ask)) return ask.actions.filter((action) => action.kind === "open");
+  return ask.actions.filter((action) => ask.status === "open" || (ask.status === "in_progress" && ask.autoStatus === true) || action.kind !== "send");
+}
+
+/** The asks an agent's composer pill counts and its popover lists: the ones it owns, the ones relayed to it, and the one it was opened to discuss. */
+export function readerAsks<T extends Pick<Ask, "ownerAgentId" | "relayedTo" | "discussionAgentId">>(asks: readonly T[], agentId: string): T[] {
+  return asks.filter(
+    (ask) => ask.ownerAgentId === agentId || ask.discussionAgentId === agentId || ask.relayedTo?.some((entry) => entry.agentId === agentId),
+  );
+}
+
+/** The composer pill's face: the same asks its popover lists (this agent's own, relayed and discussed open and in-progress ones). */
+export function pillLabel(asks: readonly Pick<Ask, "ownerAgentId" | "status" | "relayedTo" | "discussionAgentId">[], agentId: string): string {
+  const mine = readerAsks(asks, agentId);
+  const open = mine.filter((ask) => ask.status === "open").length;
+  const working = mine.filter((ask) => ask.status === "in_progress").length;
+  const parts = [open > 0 ? `${open}` : "", working > 0 ? `${working} in progress` : ""].filter(Boolean);
+  return parts.length ? `Asks · ${parts.join(" · ")}` : "No asks";
+}
+
+/** Latest relay per reader, including closed asks so completing a batch never reopens an older one. */
+export function latestRelays(asks: readonly Pick<Ask, "relayedTo">[]): Record<string, RelayStamp> {
+  return asks.flatMap((ask) => ask.relayedTo ?? []).reduce<Record<string, RelayStamp>>((latest, entry) => {
+    if (!latest[entry.agentId] || entry.at > latest[entry.agentId]!.at) latest[entry.agentId] = entry;
+    return latest;
+  }, {});
+}
+
+/**
+ * Keys (`workspaceId/id`) of the popover rows that start expanded: the still-open (open or in-progress) asks of the
+ * newest relay to this agent, newest first, which is the order the reply pointed at them. Empty when none.
+ */
+export function firstExpanded(asks: readonly Pick<Ask, "workspaceId" | "id" | "status" | "orphaned" | "relayedTo">[], agentId: string, latest?: RelayStamp): string[] {
+  const relayed = asks.flatMap((ask) => {
+    const entry = ask.relayedTo?.find((entry) => entry.agentId === agentId);
+    const key = `${ask.workspaceId}/${ask.id}`;
+    return entry ? [{ key, at: Date.parse(entry.at), batch: entry.batch, index: entry.index, eligible: !ask.orphaned && OPEN_STATUSES.includes(ask.status) }] : [];
+  }).sort((a, b) => b.at - a.at || (a.index ?? 0) - (b.index ?? 0));
+  const newest = latest ? (latest.batch !== undefined ? latest : relayed.find((entry) => entry.at === Date.parse(latest.at))) : relayed[0];
+  return relayed
+    .filter((entry) => entry.eligible && (newest?.batch !== undefined ? entry.batch === newest.batch : entry === newest))
+    .map((entry) => entry.key);
+}
+
+/** The harness relays the asks a reply's pointer lines name, in pointer order, to the agent whose chat holds the reply. */
+export const RelayInputSchema = z.object({
+  readerAgentId: z.string().min(1),
+  asks: z.array(z.object({ workspaceId: z.string(), id: z.string() })).min(1),
+});
+
+/** Move an open ask whose owner is closed to a live agent; `by` is the caller's agent id, recorded in the log. */
+export const ReassignInputSchema = z.object({ workspaceId: z.string().min(1), id: z.string().min(1), toAgentId: z.string().min(1), reason: z.string().trim().min(1), by: z.string().trim().min(1) });
+
+/** Close (mark done) an open ask whose owner is closed; `by` is the caller's agent id, recorded in the log. */
+export const CloseInputSchema = z.object({ workspaceId: z.string().min(1), id: z.string().min(1), reason: z.string().trim().min(1), by: z.string().trim().min(1) });
 
 /** The workspaces an ask shows in: its own, and the one it is being explained in, so the human answers it there. */
 export function workspacesOf(ask: Pick<Ask, "workspaceId" | "discussionWorkspaceId">): string[] {
@@ -192,6 +267,9 @@ export const listAsks = defineRpc({
   input: z.object({ workspaceId: z.string().optional(), includeClosed: z.boolean().optional() }),
   output: z.object({
     asks: z.array(AskSchema),
+    /** Active asks plus inactive asks relayed to an agent, for composer pills and their panels only. */
+    composerAsks: z.array(AskSchema).optional(),
+    latestRelays: z.record(z.string(), RelayStampSchema).optional(),
     /** Workspace id → display name, filled when listing every workspace. */
     workspaceNames: z.record(z.string(), z.string()).optional(),
   }),
@@ -207,7 +285,8 @@ export const actOnAsk = defineRpc({
     actionId: z.string().optional(),
     note: z.string().optional(),
   }),
-  output: z.object({ ask: AskSchema, notified: z.boolean() }),
+  /** How the owning agent hears of it: now, when its current turn ends, or never (orphaned). */
+  output: z.object({ ask: AskSchema, delivery: z.enum(["sent", "queued", "nobody"]) }),
 });
 
 /**
@@ -237,7 +316,7 @@ export function discussionTitle(ask: Pick<Ask, "id" | "title">): string {
   return ask.title.length + head.length <= max ? head + ask.title : `${head}${ask.title.slice(0, max - head.length - 1).trimEnd()}…`;
 }
 
-/** Ask an agent to bring its asks up to date. Sent now if it is idle or can take a steer, otherwise when its turn ends. */
+/** Ask an agent to bring its asks up to date. Sent now if idle, otherwise when its turn ends. */
 export const refreshAsks = defineRpc({
   name: "asks.refresh",
   input: z.object({ agentId: z.string() }),
