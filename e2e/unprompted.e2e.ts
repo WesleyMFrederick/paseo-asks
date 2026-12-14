@@ -46,7 +46,7 @@ for (const { provider, skip } of cases) {
         provider,
       );
 
-      // Taken as the first turn ends, before the nudge classifier could start a second one.
+      // Taken as the first turn ends, before a nudge could start a second one.
       const asks = sandbox.asks().filter((ask) => ask.ownerAgentId === agent);
       const firstTurn = (await sandbox.timeline(agent)).split(NUDGED)[0]!;
       expect(asks, `no ask after the first turn:\n${firstTurn}`).not.toEqual([]);
