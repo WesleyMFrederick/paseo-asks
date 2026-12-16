@@ -128,6 +128,20 @@ describe("asks", () => {
     expect(courier.sent).toHaveLength(1);
   });
 
+  it("Given an open ask, When the agent closes it via ask_update as dropped or done, Then the stored ask records an agent outcome", async () => {
+    // Given
+    await service.callTool(AGENT, "ask_create", decision);
+    await service.callTool(AGENT, "ask_create", { kind: "followup", title: "File follow-up" });
+    // When
+    await service.callTool(AGENT, "ask_update", { id: "A1", status: "dropped" });
+    await service.callTool(AGENT, "ask_update", { id: "A2", status: "done" });
+    // Then
+    expect(store.get(WS, "A1")).toMatchObject({ status: "dropped", outcome: { by: "agent", at: expect.any(String) } });
+    expect(store.get(WS, "A2")).toMatchObject({ status: "done", outcome: { by: "agent", at: expect.any(String) } });
+    expect(Date.parse(store.get(WS, "A1")!.outcome!.at)).not.toBeNaN();
+    expect(Date.parse(store.get(WS, "A2")!.outcome!.at)).not.toBeNaN();
+  });
+
   it("survives a restart with messages still pending", async () => {
     await service.callTool(AGENT, "ask_create", decision);
     courier.states.set(AGENT, "running");

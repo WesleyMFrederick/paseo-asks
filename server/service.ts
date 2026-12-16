@@ -5,7 +5,7 @@ import { REFRESH } from "./nudge";
 import type { Delivery as OutboxDelivery, Outbox } from "./outbox";
 import type { Reach, ReachAll, ReachCheck } from "./reachability";
 import type { FlipLogEntry } from "./run-status";
-import type { AskStore, NewAsk } from "./store";
+import type { AskPatch, AskStore, NewAsk } from "./store";
 
 export const INSTRUCTIONS = `Asks are the human's list of what you need from them, shown in Paseo outside this chat, with buttons that answer you.
 - Rule: never end a turn with a question, a choice or a request for the human in chat alone. Call ask_create first, then point to it ("see A3").
@@ -203,7 +203,7 @@ export class AsksService {
           const { id, ...patch } = UpdateInput.parse(args);
           const ask = this.require(workspaceId, id);
           checkActions(patch.actions ?? []);
-          let applied: typeof patch & { autoStatus?: boolean } = patch;
+          let applied: AskPatch = patch;
           if (agentId === ask.ownerAgentId && (patch.status === "open" || patch.status === "in_progress")) {
             // The owner is mid-turn, so "open" means in_progress (automatic); its own in_progress is a deliberate hold.
             const auto = patch.status === "open";
@@ -220,7 +220,15 @@ export class AsksService {
           };
           let updated: Ask;
           try {
-            updated = await this.store.update(workspaceId, id, applied, { inLock: sideChatChange });
+            updated = await this.store.update(
+              workspaceId,
+              id,
+              (current) =>
+                patch.status && !OPEN_STATUSES.includes(patch.status) && (current.status !== patch.status || !current.outcome)
+                  ? { ...applied, outcome: { by: "agent" as const, at: new Date().toISOString() } }
+                  : applied,
+              { inLock: sideChatChange },
+            );
           } catch (error) {
             if (told) this.outbox.remove(told.id);
             throw error;

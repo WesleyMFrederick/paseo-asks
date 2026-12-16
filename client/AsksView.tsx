@@ -2,7 +2,7 @@ import type { PluginTheme } from "@getpaseo/plugin";
 import { useRpc } from "@getpaseo/plugin/client";
 import { Icon, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/react-native";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { actOnAsk, awaitingDelivery, discussAsk, firstExpanded, listAsks, OPEN_STATUSES, readerAsks, refreshAsks, stillListed, visibleActions, type Action, type Ask, type PrState } from "../shared/asks";
 import { Markdown, openLink } from "./Markdown";
@@ -39,7 +39,8 @@ export function useAsks(workspaceId?: string) {
 
 /**
  * Closed asks (done or dropped) the default list leaves out, fetched with `includeClosed` only while `enabled`.
- * Contract: never polls; it loads when the closed view opens and again when an act invalidates `["asks"]`.
+ * Contract: never polls; it loads when the closed view opens, when an act invalidates `["asks"]`, and when the active
+ * list's membership changes while the closed view is open.
  */
 function useClosedAsks(workspaceId: string | undefined, enabled: boolean) {
   const list = useRpc(listAsks);
@@ -55,14 +56,30 @@ export function AsksView({ theme, compact, workspaceId, openAgent }: ViewProps) 
   const asks = useAsks(workspaceId);
   const [showClosed, setShowClosed] = useState(false);
   const closed = useClosedAsks(workspaceId, showClosed);
+  const queryClient = useQueryClient();
+  const scope = workspaceId ?? "*";
+  const activeSignature = asks.data ? asks.data.asks.map((ask) => `${ask.workspaceId}/${ask.id}`).sort().join("\n") : null;
+  const seenActive = useRef<{ scope: string; signature: string } | null>(null);
+
+  useEffect(() => {
+    if (!showClosed || activeSignature === null) {
+      seenActive.current = null;
+      return;
+    }
+    const previous = seenActive.current;
+    seenActive.current = { scope, signature: activeSignature };
+    if (previous && previous.scope === scope && previous.signature !== activeSignature) {
+      void queryClient.invalidateQueries({ queryKey: ["asks", scope, "closed"] });
+    }
+  }, [showClosed, scope, activeSignature, queryClient]);
 
   if (asks.isPending) return <Message styles={styles} text="Loading asks…" />;
   if (asks.isError) return <Message styles={styles} text={`Could not load asks: ${asks.error.message}`} danger />;
   const all = asks.data.asks;
   const names = { ...asks.data.workspaceNames, ...closed.data?.workspaceNames };
-  // Only asks the active list leaves out, so a closed ask whose answer awaits delivery is not shown twice.
-  const closedAsks = closed.data?.asks.filter((ask) => !stillListed(ask)) ?? [];
-
+  const activeKeys = new Set(all.map((ask) => `${ask.workspaceId}/${ask.id}`));
+  // Only asks the active list leaves out, so a closed ask whose answer awaits delivery (or was just relisted) is not shown twice.
+  const closedAsks = closed.data?.asks.filter((ask) => !stillListed(ask) && !activeKeys.has(`${ask.workspaceId}/${ask.id}`)) ?? [];
   const groups = workspaceId ? [[workspaceId, all] as const] : [...groupBy(all, (ask) => ask.workspaceId)];
   return (
     <ScrollView style={styles.screen} contentContainerStyle={styles.content}>
@@ -160,8 +177,8 @@ function AskSections(props: {
 }
 
 /**
- * One agent's asks (its own and those relayed to it), a Refresh that asks it to bring them up to date, and an Open wide
- * to the Asks panel when given, for the composer pill's popover. The newest relay's asks start expanded.
+ * One agent's open and in-progress asks (its own and those relayed to it), a Refresh that asks it to bring them up to date,
+ * and an Open wide to the Asks panel when given, for the composer pill's popover. The newest relay's asks start expanded.
  */
 export function AgentAsks(props: {
   theme: PluginTheme;
@@ -188,7 +205,7 @@ export function AgentAsks(props: {
 
   if (asks.isPending) return <Message styles={styles} text="Loading asks…" />;
   if (asks.isError) return <Message styles={styles} text={`Could not load asks: ${asks.error.message}`} danger />;
-  const readable = readerAsks(asks.data.asks, agentId);
+  const readable = readerAsks(asks.data.asks, agentId).filter((ask) => OPEN_STATUSES.includes(ask.status));
   const expanded = firstExpanded(readable, agentId, asks.data.latestRelays?.[agentId]);
   // The newest relay's asks lead their section, in pointer order, so an opened card never sits below the chat's own asks.
   const listed = [
@@ -267,8 +284,9 @@ function AskRow(props: {
 function closedNote(ask: Ask): string {
   const { outcome } = ask;
   const status = ask.status === "dropped" ? "Dropped" : "Done";
-  const who = outcome ? ` by ${outcome.by === "agent" ? "an agent" : "you"} ${age(outcome.at)} ago` : "";
-  const what = [outcome?.label, outcome?.note].filter(Boolean).join(" · ");
+  if (!outcome) return `${status} (who and when not recorded)`;
+  const who = ` by ${outcome.by === "agent" ? "an agent" : "you"} ${age(outcome.at)} ago`;
+  const what = [outcome.label, outcome.note].filter(Boolean).join(" · ");
   return `${status}${who}${what ? `: ${what}` : ""}`;
 }
 

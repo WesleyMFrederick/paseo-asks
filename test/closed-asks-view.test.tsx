@@ -3,7 +3,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createElement } from "react";
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { AsksView } from "../client/AsksView";
+import { AgentAsks, AsksView } from "../client/AsksView";
 import { listAnswer, listAsks, type Ask } from "../shared/asks";
 
 const host = vi.hoisted(() => ({
@@ -131,5 +131,95 @@ describe("Closed asks view", () => {
     // Then
     expect(texts()).toContain("NOT DELIVERED");
     expect(texts().some((text) => text.includes("Ship it") && text.includes("Ship after the freeze."))).toBe(true);
+  });
+
+  it("Given a done ask with an undelivered held answer and no open asks, When the composer popover renders, Then it shows no open asks and omits the closed ask", async () => {
+    // Given
+    const held = stored("A3", {
+      ownerAgentId: "owner", title: "Answered but not delivered", status: "done",
+      outcome: { label: "Ship it", by: "human", at: "2026-12-02T00:00:00.000Z" },
+      undelivered: { at: "2026-12-02T00:00:00.000Z", reason: "agent is archived", messages: [{ id: "m1", text: "Ship it" }] },
+    });
+    host.rpc.mockImplementation(async (rpc, input: { includeClosed?: boolean }) => {
+      if (rpc === listAsks) return listAnswer([held], input.includeClosed);
+      throw new Error("Unexpected RPC");
+    });
+    // When
+    await act(async () => {
+      renderer = create(createElement(QueryClientProvider, { client: queryClient },
+        createElement(AgentAsks, { theme, compact: false, workspaceId: WORKSPACE, agentId: "owner" })));
+    });
+    await settle();
+    // Then
+    expect(texts()).toContain("This agent has no open asks.");
+    expect(texts()).not.toContain("Answered but not delivered");
+    expect(texts()).not.toContain("NOT DELIVERED");
+  });
+
+  it("Given an agent-dropped ask and an older closed ask without an outcome, When closed history renders, Then it shows who dropped the ask and makes missing metadata explicit", async () => {
+    // Given
+    const agentDropped = stored("A4", {
+      title: "Dropped by agent", status: "dropped",
+      outcome: { by: "agent", at: "2026-12-02T00:00:00.000Z" },
+    });
+    const legacyDropped = stored("A5", {
+      title: "Legacy dropped", status: "dropped",
+    });
+    await openPanel([agentDropped, legacyDropped]);
+    // When
+    const toggle = renderer!.root.findAll((node) => node.type === "Pressable" && node.props.accessibilityLabel === "Show closed asks");
+    await act(async () => { toggle[0]!.props.onPress(); });
+    await settle();
+    // Then
+    expect(texts().some((text) => /^Dropped by an agent .+ ago$/.test(text))).toBe(true);
+    expect(texts()).toContain("Dropped (who and when not recorded)");
+    expect(texts()).not.toContain("Dropped");
+  });
+
+  it("Given closed history is open showing an abandoned ask, When the active list refreshes with the ask relisted, Then it appears once and refreshes closed history only on membership changes", async () => {
+    // Given
+    const abandoned = stored("A1", {
+      title: "Relisted ask", status: "done",
+      outcome: { label: "Ship it", by: "human", at: "2026-12-02T00:00:00.000Z" },
+      undelivered: {
+        at: "2026-12-02T00:00:00.000Z", reason: "agent is archived",
+        messages: [{ id: "m1", text: "Ship it" }],
+        abandoned: { at: "2026-12-03T00:00:00.000Z", reason: "owner gone" },
+      },
+    });
+    const relisted: Ask = {
+      ...abandoned,
+      undelivered: { at: "2026-12-02T00:00:00.000Z", reason: "agent is archived", messages: [{ id: "m1", text: "Ship it" }] },
+    };
+    const store: Ask[] = [abandoned];
+    await openPanel(store);
+    const toggle = renderer!.root.findAll((node) => node.type === "Pressable" && node.props.accessibilityLabel === "Show closed asks");
+    await act(async () => { toggle[0]!.props.onPress(); });
+    await settle();
+    expect(closedRequests()).toHaveLength(1);
+    expect(texts()).toContain("CLOSED");
+    expect(texts().filter((text) => text === "Relisted ask")).toHaveLength(1);
+
+    // When: active list refreshes with unchanged membership
+    await act(async () => { await queryClient.refetchQueries({ queryKey: ["asks", WORKSPACE], exact: true }); });
+    await settle();
+    // Then: no extra includeClosed request
+    expect(closedRequests()).toHaveLength(1);
+
+    // When: A1 is relisted into the active list
+    store[0] = relisted;
+    await act(async () => { await queryClient.refetchQueries({ queryKey: ["asks", WORKSPACE], exact: true }); });
+    await settle();
+    // Then: A1 appears only once (in NOT DELIVERED, not CLOSED) and closed history refreshed once
+    expect(texts().filter((text) => text === "Relisted ask")).toHaveLength(1);
+    expect(texts()).toContain("NOT DELIVERED");
+    expect(texts()).not.toContain("CLOSED");
+    expect(closedRequests()).toHaveLength(2);
+
+    // When: active list refreshes again with the same membership
+    await act(async () => { await queryClient.refetchQueries({ queryKey: ["asks", WORKSPACE], exact: true }); });
+    await settle();
+    // Then: still no extra includeClosed request
+    expect(closedRequests()).toHaveLength(2);
   });
 });
