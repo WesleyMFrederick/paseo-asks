@@ -58,12 +58,14 @@ export class AskStore {
   /**
    * `touch: false` for bookkeeping (a PR snapshot, a relay) that should not count as the ask changing. `inLock` runs
    * under the workspace lock, after the change is decided and before the file is written: a throw aborts the write.
+   * A function patch is computed under the lock from the ask as it is at write time, for a change that depends on it.
    */
-  update(workspaceId: string, id: string, patch: AskPatch, { touch = true, inLock }: { touch?: boolean; inLock?: (current: Ask, next: Ask) => void } = {}): Promise<Ask> {
+  update(workspaceId: string, id: string, patchOf: AskPatch | ((current: Ask) => AskPatch), { touch = true, inLock }: { touch?: boolean; inLock?: (current: Ask, next: Ask) => void } = {}): Promise<Ask> {
     return this.mutate(workspaceId, (file) => {
       const index = file.asks.findIndex((ask) => ask.id === id);
       if (index < 0) throw new Error(`No ask ${id} in this workspace`);
       const current = file.asks[index]!;
+      const patch = typeof patchOf === "function" ? patchOf(current) : patchOf;
       const next: Ask = {
         ...current,
         ...patch,
@@ -72,6 +74,8 @@ export class AskStore {
         actions: patch.actions ? withIds(patch.actions) : current.actions,
         // A send is over once the ask is open again.
         ...(patch.status === "open" ? { sentAt: undefined } : {}),
+        // A reopened ask's held answers count again: the sweep's abandoned mark is only for closed asks.
+        ...(patch.status && OPEN_STATUSES.includes(patch.status) ? reopened(Object.hasOwn(patch, "undelivered") ? patch.undelivered : current.undelivered) : {}),
         updatedAt: touch ? this.now().toISOString() : current.updatedAt,
       };
       inLock?.(current, next);
@@ -229,4 +233,11 @@ export class AskStore {
 
 function withIds(actions: Omit<Action, "id">[]): Action[] {
   return actions.map((action, index) => ({ ...action, id: `a${index + 1}` }));
+}
+
+/** The undelivered record of an ask being opened, without the sweep's abandoned mark; nothing when there is no mark. */
+function reopened(record: Ask["undelivered"]): Pick<Ask, "undelivered"> | Record<string, never> {
+  if (!record?.abandoned) return {};
+  const { abandoned: _abandoned, ...kept } = record;
+  return { undelivered: kept };
 }

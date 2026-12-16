@@ -12,15 +12,19 @@ import { listen } from "./server/listener";
 import { NUDGE, shouldNudge } from "./server/nudge";
 import { Outbox, type Courier } from "./server/outbox";
 import { dataDir } from "./server/paths";
+import { ownerReach, type PaseoPresence } from "./server/reachability";
 import { undeliveredHooks } from "./server/undelivered";
 import { governorVerified, governorWaker, loadWakeConfig, WakeConfigError, type WakeConfig } from "./server/wake";
 import { RunStatus, type FlipLogEntry } from "./server/run-status";
+import { timerTick } from "./server/timer-tick";
 import { AskStore } from "./server/store";
 import { AsksService, INSTRUCTIONS, TOOLS, type OwnerState } from "./server/service";
 import { PrWatcher } from "./server/watcher";
 
 const FLUSH_EVERY_MS = 20_000;
 const PR_EVERY_MS = 120_000;
+/** How often asks whose owner can never be woken are closed or their held answers marked abandoned. */
+const SWEEP_EVERY_MS = 10 * 60_000;
 
 export default function contribute(server: PluginServerContext) {
   const dir = dataDir();
@@ -84,6 +88,29 @@ export default function contribute(server: PluginServerContext) {
   const service = new AsksService(store, outbox, (agentId) => agents.workspaceOf(agentId), (entry) =>
     appendFileSync(actLog, `${JSON.stringify(entry)}\n`),
   logFlip, ownerState);
+  // Without wake.json no archived owner is wakeable, and a machine without the governor must not lose asks.
+  const reach = wakeConfig
+    ? ownerReach(async (agentId): Promise<PaseoPresence> => {
+        const handle = requirePaseo().agents.ref(agentId);
+        const found = await handle.refresh();
+        if (!found) return { state: "gone" };
+        return handle.archivedAt ? { state: "archived", archivedAt: handle.archivedAt } : { state: "live" };
+      }, wakeConfig.restoreList)
+    : null;
+  if (!reach) console.error("[asks] no wake.json; the reachability sweep is off, so asks of unreachable owners stay listed");
+  const tick = timerTick({
+    outbox,
+    sweep: reach
+      ? () =>
+          service
+            .sweepUnreachable(reach)
+            .then(({ closed, abandoned, relisted }) => {
+              if (closed.length + abandoned.length + relisted.length) console.log(`[asks] reachability sweep closed ${closed.length}, marked ${abandoned.length} abandoned, relisted ${relisted.length}`);
+            })
+            .catch((error) => console.error("[asks] reachability sweep failed", error))
+      : null,
+    sweepEveryMs: SWEEP_EVERY_MS,
+  });
   const lastOutputs = new LastOutputs(dir);
   const gh = findGh();
   if (!gh) console.error("[asks] gh not found; PR asks will show no live status");
@@ -178,17 +205,15 @@ export default function contribute(server: PluginServerContext) {
     "/close": async (input) => service.close(CloseInputSchema.parse(input)),
   });
   const timer = setInterval(() => {
-    // A tick during a running flush (a slow resume) is skipped, not queued behind it.
-    if (paseo && !outbox.busy() && outbox.pending().length) void outbox.flush();
+    if (!paseo) return;
+    tick();
     // RunStatus has no "archived": an archived owner is not running, which is all reconcile needs.
-    if (paseo) {
-      runStatus
-        .reconcile(async (agentId) => {
-          const state = await courier.state(agentId);
-          return state === "archived" ? "gone" : state;
-        })
-        .catch((error) => console.error("[asks] status reconcile failed", error));
-    }
+    runStatus
+      .reconcile(async (agentId) => {
+        const state = await courier.state(agentId);
+        return state === "archived" ? "gone" : state;
+      })
+      .catch((error) => console.error("[asks] status reconcile failed", error));
   }, FLUSH_EVERY_MS);
 
   const prTimer = setInterval(() => void watcher?.refresh(), PR_EVERY_MS);

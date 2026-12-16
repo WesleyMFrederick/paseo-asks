@@ -55,11 +55,19 @@ const execRunner: Runner = (command, { cwd, timeoutMs }) =>
     });
   });
 
+/** A restore-list row as far as the plugin reads it; other fields are ignored. */
+export interface RestoreRow {
+  agentId?: unknown;
+  event?: unknown;
+  ts?: unknown;
+  cwd?: unknown;
+}
+
 /**
  * The latest restore-list row for the agent (last line wins), or undefined when it has no row or there is no list.
  * Lines that are not JSON objects are skipped. Throws when the list exists but cannot be read (a directory, no access).
  */
-function latestRow(restoreList: string, agentId: string): { event?: unknown; ts?: unknown } | undefined {
+export function latestRow(restoreList: string, agentId: string): RestoreRow | undefined {
   if (!existsSync(restoreList)) return undefined;
   return readFileSync(restoreList, "utf8")
     .split("\n")
@@ -67,7 +75,7 @@ function latestRow(restoreList: string, agentId: string): { event?: unknown; ts?
     .flatMap((line) => {
       try {
         const row: unknown = JSON.parse(line);
-        return typeof row === "object" && row !== null ? [row as { agentId?: unknown; event?: unknown; ts?: unknown }] : [];
+        return typeof row === "object" && row !== null ? [row as RestoreRow] : [];
       } catch {
         return [];
       }
@@ -88,7 +96,7 @@ function latestEvent(restoreList: string, agentId: string): string | undefined {
 export function governorVerified(config: WakeConfig | null): (agentId: string, since: string) => Promise<boolean> {
   return async (agentId, since) => {
     if (!config) return false;
-    let row: { event?: unknown; ts?: unknown } | undefined;
+    let row: RestoreRow | undefined;
     try {
       row = latestRow(config.restoreList, agentId);
     } catch {
@@ -104,7 +112,10 @@ function lastLine(text: string): string | undefined {
   return text.split("\n").map((line) => line.trim()).filter(Boolean).at(-1);
 }
 
-/** Wakes an archived owner through the configured command, only when its latest restore-list row is `paused`. */
+/**
+ * Wakes an archived owner through the configured command, only when its latest restore-list row is `paused` or
+ * `seeded` (a governor row for an agent archived before the governor existed); `agent-governor resume` accepts both.
+ */
 export function governorWaker(config: WakeConfig | null, run: Runner = execRunner): (agentId: string) => Promise<WakeResult> {
   return async (agentId) => {
     if (!config) return { kind: "not_paused", reason: "no wake command configured" };
@@ -115,7 +126,7 @@ export function governorWaker(config: WakeConfig | null, run: Runner = execRunne
       return { kind: "failed", reason: `cannot read restore list ${config.restoreList}: ${error instanceof Error ? error.message : String(error)}` };
     }
     if (event === undefined) return { kind: "not_paused", reason: "no governor restore row" };
-    if (event !== "paused") return { kind: "not_paused", reason: `latest restore event is ${event}` };
+    if (event !== "paused" && event !== "seeded") return { kind: "not_paused", reason: `latest restore event is ${event}` };
     const command = config.command.map((part) => part.replaceAll("{agentId}", agentId));
     try {
       const { code, stdout, stderr } = await run(command, { cwd: config.cwd, timeoutMs: config.timeoutMs ?? DEFAULT_TIMEOUT_MS });

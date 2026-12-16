@@ -192,4 +192,38 @@ export const asks: Ask[] = [
     relayedTo: [{ agentId: "phone-reader", at: ago(1), batch: "relay-3", index: 0 }],
     updatedAt: ago(5),
   },
+  // Closed by the reachability sweep: its owner's thread was archived with no restore row. Listed only under Show closed asks.
+  {
+    ...base,
+    id: "A10",
+    workspaceId: "api",
+    ownerAgentId: "checkout-old",
+    kind: "question",
+    status: "done",
+    title: "Keep the old coupon table for a week after the cutover?",
+    outcome: {
+      note: "Owner checkout-old can never hear an answer (archived with no restore row); closed by the reachability sweep. Re-raise or queue the work if it is still wanted.",
+      by: "agent",
+      at: ago(15),
+    },
+    updatedAt: ago(15),
+  },
+  // Answered, but the sweep gave up delivering the answer: its owner's thread is gone.
+  {
+    ...base,
+    id: "A11",
+    workspaceId: "api",
+    ownerAgentId: "tax-old",
+    kind: "decision",
+    status: "done",
+    title: "Round tax per line or per order?",
+    outcome: { actionId: "a1", label: "Per line", by: "human", at: ago(90) },
+    undelivered: {
+      at: ago(90),
+      reason: "agent tax-old is archived",
+      messages: [{ id: "m1", text: "[asks] A11 answered: Per line" }],
+      abandoned: { at: ago(30), reason: "owner tax-old can never be woken: no Paseo record" },
+    },
+    updatedAt: ago(30),
+  },
 ];

@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import { Outbox, type AgentState, type Courier, type WakeResult } from "../server/outbox";
-import { AskAlreadyClosedError, AskOwnerLiveError, AsksService, AskTargetNotLiveError, type ActLogEntry, type AdminLogEntry, type OwnerState as AdminOwnerState } from "../server/service";
+import { AskAlreadyClosedError, AskOwnerChangedError, AskOwnerLiveError, AsksService, AskTargetNotLiveError, type ActLogEntry, type AdminLogEntry, type OwnerState as AdminOwnerState } from "../server/service";
 import { AskStore } from "../server/store";
 import { undeliveredHooks } from "../server/undelivered";
 import { governorVerified } from "../server/wake";
@@ -126,6 +126,20 @@ describe("asks", () => {
     await service.callTool(AGENT, "ask_resolve", { id: "A1", note: "merged" });
     expect(store.get(WS, "A1")).toMatchObject({ status: "done", outcome: { by: "agent", note: "merged" } });
     expect(courier.sent).toHaveLength(1);
+  });
+
+  it("Given an open ask, When the agent closes it via ask_update as dropped or done, Then the stored ask records an agent outcome", async () => {
+    // Given
+    await service.callTool(AGENT, "ask_create", decision);
+    await service.callTool(AGENT, "ask_create", { kind: "followup", title: "File follow-up" });
+    // When
+    await service.callTool(AGENT, "ask_update", { id: "A1", status: "dropped" });
+    await service.callTool(AGENT, "ask_update", { id: "A2", status: "done" });
+    // Then
+    expect(store.get(WS, "A1")).toMatchObject({ status: "dropped", outcome: { by: "agent", at: expect.any(String) } });
+    expect(store.get(WS, "A2")).toMatchObject({ status: "done", outcome: { by: "agent", at: expect.any(String) } });
+    expect(Date.parse(store.get(WS, "A1")!.outcome!.at)).not.toBeNaN();
+    expect(Date.parse(store.get(WS, "A2")!.outcome!.at)).not.toBeNaN();
   });
 
   it("survives a restart with messages still pending", async () => {
@@ -378,7 +392,7 @@ describe("asks", () => {
       expect(store.get(WS, "A1")?.undelivered).toBeUndefined();
     });
 
-    it("Given open, closed and closed-but-undelivered asks, When the open list is built, Then it keeps the open ones and the undelivered closed one", () => {
+    it("Given open, closed, closed-but-undelivered and abandoned asks, When the open list is built, Then it keeps the open ones and the undelivered closed one", () => {
       // Given
       const undelivered = { at: "", reason: "agent is gone", messages: [{ id: "m1", text: "x" }] };
       // When / Then
@@ -386,6 +400,7 @@ describe("asks", () => {
       expect(stillListed({ status: "in_progress" })).toBe(true);
       expect(stillListed({ status: "done" })).toBe(false);
       expect(stillListed({ status: "dropped", undelivered })).toBe(true);
+      expect(stillListed({ status: "done", undelivered: { ...undelivered, abandoned: { at: "", reason: "owner can never be woken" } } })).toBe(false);
     });
 
     describe("delivery contract: at least once, never lost silently", () => {
@@ -1010,6 +1025,35 @@ describe("asks", () => {
       expect(store.get(WS, "A1")?.outcome).toBeUndefined();
       expect(log).toHaveBeenCalledTimes(1);
       expect(log).toHaveBeenCalledWith(expect.objectContaining({ verb: "close", before: "done", error: expect.stringMatching(/^AskAlreadyClosedError: /) }));
+    });
+
+    it("Given the human answers the ask while its closed owner is being looked up, When it is closed, Then it throws AskAlreadyClosedError and the human's answer stays", async () => {
+      // Given
+      const racing = new AsksService(store, outbox, async (agentId) => workspaces[agentId] ?? null, log, () => {}, async () => {
+        await store.update(WS, "A1", { status: "done", outcome: { note: "eu-central", by: "human", at: new Date().toISOString() } });
+        return "closed";
+      });
+      // When
+      const closing = racing.close({ workspaceId: WS, id: "A1", reason: "owner gone", by: "cos-1" });
+      // Then
+      await expect(closing).rejects.toBeInstanceOf(AskAlreadyClosedError);
+      expect(new AskStore(dir).get(WS, "A1")?.outcome).toMatchObject({ by: "human", note: "eu-central" });
+      expect(log).toHaveBeenCalledWith(expect.objectContaining({ verb: "close", error: expect.stringMatching(/^AskAlreadyClosedError: /) }));
+    });
+
+    it("Given the ask is reassigned while its closed owner is being looked up, When it is closed, Then it throws AskOwnerChangedError and the new owner's ask stays open", async () => {
+      // Given
+      const racing = new AsksService(store, outbox, async (agentId) => workspaces[agentId] ?? null, log, () => {}, async () => {
+        await store.move({ workspaceId: WS, id: "A1" }, { workspaceId: WS, ownerAgentId: NEIGHBOR }, () => "taken over");
+        return "closed";
+      });
+      // When
+      const closing = racing.close({ workspaceId: WS, id: "A1", reason: "owner gone", by: "cos-1" });
+      // Then
+      await expect(closing).rejects.toBeInstanceOf(AskOwnerChangedError);
+      const ask = new AskStore(dir).get(WS, "A1");
+      expect(ask).toMatchObject({ ownerAgentId: NEIGHBOR, status: "open" });
+      expect(ask?.outcome).toBeUndefined();
     });
   });
 });

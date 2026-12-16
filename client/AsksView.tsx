@@ -2,9 +2,9 @@ import type { PluginTheme } from "@getpaseo/plugin";
 import { useRpc } from "@getpaseo/plugin/client";
 import { Icon, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/react-native";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import { actOnAsk, discussAsk, firstExpanded, listAsks, OPEN_STATUSES, readerAsks, refreshAsks, visibleActions, type Action, type Ask, type PrState } from "../shared/asks";
+import { actOnAsk, awaitingDelivery, discussAsk, firstExpanded, listAsks, OPEN_STATUSES, readerAsks, refreshAsks, stillListed, visibleActions, type Action, type Ask, type PrState } from "../shared/asks";
 import { Markdown, openLink } from "./Markdown";
 
 export const POLL_MS = 4000;
@@ -37,36 +37,93 @@ export function useAsks(workspaceId?: string) {
   });
 }
 
+/**
+ * Closed asks (done or dropped) the default list leaves out, fetched with `includeClosed` only while `enabled`.
+ * Contract: never polls; it loads when the closed view opens, when an act invalidates `["asks"]`, and when the active
+ * list's membership changes while the closed view is open.
+ */
+function useClosedAsks(workspaceId: string | undefined, enabled: boolean) {
+  const list = useRpc(listAsks);
+  return useQuery({
+    queryKey: ["asks", workspaceId ?? "*", "closed"],
+    queryFn: () => list({ workspaceId, includeClosed: true }),
+    enabled,
+  });
+}
+
 export function AsksView({ theme, compact, workspaceId, openAgent }: ViewProps) {
   const styles = useMemo(() => makeStyles(theme, compact), [theme, compact]);
   const asks = useAsks(workspaceId);
+  const [showClosed, setShowClosed] = useState(false);
+  const closed = useClosedAsks(workspaceId, showClosed);
+  const queryClient = useQueryClient();
+  const scope = workspaceId ?? "*";
+  const activeSignature = asks.data ? asks.data.asks.map((ask) => `${ask.workspaceId}/${ask.id}`).sort().join("\n") : null;
+  const seenActive = useRef<{ scope: string; signature: string } | null>(null);
+
+  useEffect(() => {
+    if (!showClosed || activeSignature === null) {
+      seenActive.current = null;
+      return;
+    }
+    const previous = seenActive.current;
+    seenActive.current = { scope, signature: activeSignature };
+    if (previous && previous.scope === scope && previous.signature !== activeSignature) {
+      void queryClient.invalidateQueries({ queryKey: ["asks", scope, "closed"] });
+    }
+  }, [showClosed, scope, activeSignature, queryClient]);
 
   if (asks.isPending) return <Message styles={styles} text="Loading asks…" />;
   if (asks.isError) return <Message styles={styles} text={`Could not load asks: ${asks.error.message}`} danger />;
   const all = asks.data.asks;
-  if (all.length === 0) return <Message styles={styles} text={workspaceId ? "Nothing waiting on you here." : "Nothing waiting on you."} />;
-
+  const names = { ...asks.data.workspaceNames, ...closed.data?.workspaceNames };
+  const activeKeys = new Set(all.map((ask) => `${ask.workspaceId}/${ask.id}`));
+  // Only asks the active list leaves out, so a closed ask whose answer awaits delivery (or was just relisted) is not shown twice.
+  const closedAsks = closed.data?.asks.filter((ask) => !stillListed(ask) && !activeKeys.has(`${ask.workspaceId}/${ask.id}`)) ?? [];
   const groups = workspaceId ? [[workspaceId, all] as const] : [...groupBy(all, (ask) => ask.workspaceId)];
   return (
     <ScrollView style={styles.screen} contentContainerStyle={styles.content}>
+      {all.length === 0 && <Text style={styles.muted}>{workspaceId ? "Nothing waiting on you here." : "Nothing waiting on you."}</Text>}
       {groups.map(([groupId, items]) => (
         <View key={groupId} style={styles.group}>
-          {!workspaceId && <Text style={styles.workspace}>{asks.data.workspaceNames?.[groupId] ?? groupId}</Text>}
+          {!workspaceId && <Text style={styles.workspace}>{names[groupId] ?? groupId}</Text>}
           <AskSections asks={items} styles={styles} theme={theme} compact={compact} openAgent={openAgent} />
         </View>
       ))}
+      <View style={styles.buttons}>
+        <Button styles={styles} label={showClosed ? "Hide closed asks" : "Show closed asks"} onPress={() => setShowClosed(!showClosed)} />
+      </View>
+      {showClosed && closed.isPending && <Text style={styles.muted}>Loading closed asks…</Text>}
+      {showClosed && closed.isError && <Text style={styles.danger}>Could not load closed asks: {closed.error.message}</Text>}
+      {showClosed && closed.isSuccess && closedAsks.length === 0 && <Text style={styles.muted}>No closed asks.</Text>}
+      {showClosed && (
+        <AskSections
+          asks={closedAsks}
+          sections={CLOSED_SECTIONS}
+          styles={styles}
+          theme={theme}
+          compact={compact}
+          openAgent={openAgent}
+          placeOf={workspaceId ? undefined : (ask) => names[ask.workspaceId] ?? ask.workspaceId}
+        />
+      )}
     </ScrollView>
   );
 }
 
-const SECTIONS: readonly (readonly [string, string, (ask: Ask) => boolean])[] = [
+type Section = readonly [string, string, (ask: Ask) => boolean];
+
+const SECTIONS: readonly Section[] = [
   ["open", "NEEDS YOU", (ask) => ask.status === "open"],
   ["in_progress", "IN PROGRESS", (ask) => ask.status === "in_progress"],
-  // Closed asks are listed only while an answer to them is undelivered.
-  ["undelivered", "NOT DELIVERED", (ask) => !OPEN_STATUSES.includes(ask.status) && ask.undelivered !== undefined],
+  // Closed asks are listed only while an answer to them is awaiting delivery (not given up on by the sweep).
+  ["undelivered", "NOT DELIVERED", (ask) => !OPEN_STATUSES.includes(ask.status) && awaitingDelivery(ask)],
 ];
 
-/** The asks list, collapsed rows that open on tap, split into NEEDS YOU, IN PROGRESS and NOT DELIVERED. Shared by the panel, the global screen and the pill popover. */
+/** The closed view: asks done or dropped that the active list no longer shows, each with why it closed. */
+const CLOSED_SECTIONS: readonly Section[] = [["closed", "CLOSED", (ask) => !OPEN_STATUSES.includes(ask.status)]];
+
+/** The asks list, collapsed rows that open on tap, split into NEEDS YOU, IN PROGRESS and NOT DELIVERED (or the given sections). Shared by the panel, the global screen, its closed view and the pill popover. */
 function AskSections(props: {
   asks: readonly Ask[];
   styles: Styles;
@@ -77,13 +134,15 @@ function AskSections(props: {
   initialExpanded?: readonly string[];
   /** A workspace name to show above a row, for asks that live elsewhere. */
   placeOf?: (ask: Ask) => string | undefined;
+  /** Defaults to NEEDS YOU, IN PROGRESS and NOT DELIVERED. */
+  sections?: readonly Section[];
 }) {
-  const { asks, styles, theme, compact, openAgent, initialExpanded = [], placeOf } = props;
+  const { asks, styles, theme, compact, openAgent, initialExpanded = [], placeOf, sections = SECTIONS } = props;
   const [toggled, setToggled] = useState<ReadonlySet<string> | null>(null);
   const expanded = toggled ?? new Set(initialExpanded);
   return (
     <>
-      {SECTIONS.map(([section, title, shows]) => {
+      {sections.map(([section, title, shows]) => {
         const rows = asks.filter(shows);
         if (rows.length === 0) return null;
         return (
@@ -118,8 +177,8 @@ function AskSections(props: {
 }
 
 /**
- * One agent's asks (its own and those relayed to it), a Refresh that asks it to bring them up to date, and an Open wide
- * to the Asks panel when given, for the composer pill's popover. The newest relay's asks start expanded.
+ * One agent's open and in-progress asks (its own and those relayed to it), a Refresh that asks it to bring them up to date,
+ * and an Open wide to the Asks panel when given, for the composer pill's popover. The newest relay's asks start expanded.
  */
 export function AgentAsks(props: {
   theme: PluginTheme;
@@ -146,7 +205,7 @@ export function AgentAsks(props: {
 
   if (asks.isPending) return <Message styles={styles} text="Loading asks…" />;
   if (asks.isError) return <Message styles={styles} text={`Could not load asks: ${asks.error.message}`} danger />;
-  const readable = readerAsks(asks.data.asks, agentId);
+  const readable = readerAsks(asks.data.asks, agentId).filter((ask) => OPEN_STATUSES.includes(ask.status));
   const expanded = firstExpanded(readable, agentId, asks.data.latestRelays?.[agentId]);
   // The newest relay's asks lead their section, in pointer order, so an opened card never sits below the chat's own asks.
   const listed = [
@@ -207,12 +266,28 @@ function AskRow(props: {
         <Text style={styles.title}>{ask.title}</Text>
         {ask.pr && <PrBadge pr={ask.pr} styles={styles} />}
         {ask.orphaned && <Text style={styles.orphaned}>orphaned</Text>}
-        {ask.undelivered && <Text style={styles.orphaned}>not delivered</Text>}
+        {awaitingDelivery(ask) && <Text style={styles.orphaned}>not delivered</Text>}
         <Text style={styles.age}>{age(ask.updatedAt)}</Text>
       </Pressable>
+      {!OPEN_STATUSES.includes(ask.status) && <Text style={styles.closedNote}>{closedNote(ask)}</Text>}
+      {ask.undelivered?.abandoned && (
+        <Text style={styles.closedNote}>
+          Answers given up on {age(ask.undelivered.abandoned.at)} ago: {ask.undelivered.abandoned.reason}
+        </Text>
+      )}
       {expanded && <AskDetail {...props} />}
     </View>
   );
+}
+
+/** Why and how a closed ask closed: its status, who closed it and when, and the outcome's label and note. */
+function closedNote(ask: Ask): string {
+  const { outcome } = ask;
+  const status = ask.status === "dropped" ? "Dropped" : "Done";
+  if (!outcome) return `${status} (who and when not recorded)`;
+  const who = ` by ${outcome.by === "agent" ? "an agent" : "you"} ${age(outcome.at)} ago`;
+  const what = [outcome.label, outcome.note].filter(Boolean).join(" · ");
+  return `${status}${who}${what ? `: ${what}` : ""}`;
 }
 
 function AskDetail({
@@ -296,9 +371,9 @@ function AskDetail({
       {ask.orphaned && (
         <Text style={styles.orphaned}>The agent that raised this is archived and cannot be woken. Answers are kept here, undelivered.</Text>
       )}
-      {ask.undelivered && (
+      {ask.undelivered && awaitingDelivery(ask) && (
         <View style={styles.undelivered}>
-          <Text style={styles.orphaned}>Not delivered yet: {ask.undelivered.reason}</Text>
+          <Text style={styles.orphaned}>Not delivered yet (last failure: {ask.undelivered.reason})</Text>
           {ask.undelivered.messages.map((message) => (
             <Text key={message.id} style={styles.undeliveredText}>{message.text}</Text>
           ))}
@@ -417,6 +492,7 @@ function makeStyles(theme: PluginTheme, compact: boolean) {
     orphaned: { color: colors.statusWarning, fontSize: 12 },
     undelivered: { gap: 4 },
     undeliveredText: { color: colors.foregroundMuted, fontSize: 12 },
+    closedNote: { color: colors.foregroundMuted, fontSize: 12, paddingHorizontal: compact ? 12 : 10, paddingBottom: 8 },
     detail: { paddingHorizontal: compact ? 12 : 10, paddingBottom: 12, gap: 10 },
     link: { color: colors.accent, fontSize: 13 },
     buttons: { flexDirection: "row" as const, flexWrap: "wrap" as const, gap: 8 },
