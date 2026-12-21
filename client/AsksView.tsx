@@ -6,6 +6,7 @@ import { useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { actOnAsk, discussAsk, firstExpanded, listAsks, OPEN_STATUSES, readerAsks, refreshAsks, visibleActions, type Action, type Ask, type PrState } from "../shared/asks";
 import { Markdown, openLink } from "./Markdown";
+import { ScrollView as PopoverScrollView } from "@getpaseo/plugin/client/ui";
 
 export const POLL_MS = 4000;
 
@@ -154,28 +155,29 @@ export function AgentAsks(props: {
     ...readable.filter((ask) => !expanded.includes(`${ask.workspaceId}/${ask.id}`)),
   ];
   const names = asks.data.workspaceNames;
-  // No own ScrollView or width: the host popover sizes (280–420 wide) and scrolls it.
   return (
-    <View style={styles.popoverContent}>
-      {listed.length === 0 && <Text style={styles.muted}>This agent has no open asks.</Text>}
-      <AskSections
-        asks={listed}
-        styles={styles}
-        theme={theme}
-        compact={compact}
-        openAgent={openAgent}
-        initialExpanded={expanded}
-        placeOf={(ask) => (ask.workspaceId === workspaceId ? undefined : (names?.[ask.workspaceId] ?? ask.workspaceId))}
-      />
-      <View style={styles.buttons}>
-        <Button
+    <View style={styles.popoverFrame}>
+      <PopoverScrollView style={styles.popoverScroll} contentContainerStyle={styles.popoverContent} keyboardShouldPersistTaps="handled">
+        {listed.length === 0 && <Text style={styles.muted}>This agent has no open asks.</Text>}
+        <AskSections
+          asks={listed}
           styles={styles}
-          label={mutation.isPending ? "Asking…" : "Refresh asks"}
-          disabled={mutation.isPending}
-          onPress={() => mutation.mutate()}
+          theme={theme}
+          compact={compact}
+          openAgent={openAgent}
+          initialExpanded={expanded}
+          placeOf={(ask) => (ask.workspaceId === workspaceId ? undefined : (names?.[ask.workspaceId] ?? ask.workspaceId))}
         />
-        {onOpenWide && <Button styles={styles} label="Open wide" onPress={onOpenWide} />}
-      </View>
+        <View style={styles.buttons}>
+          <Button
+            styles={styles}
+            label={mutation.isPending ? "Asking…" : "Refresh asks"}
+            disabled={mutation.isPending}
+            onPress={() => mutation.mutate()}
+          />
+          {onOpenWide && <Button styles={styles} label="Open wide" onPress={onOpenWide} />}
+        </View>
+      </PopoverScrollView>
     </View>
   );
 }
@@ -402,7 +404,11 @@ function makeStyles(theme: PluginTheme, compact: boolean) {
   return {
     screen: { flex: 1, backgroundColor: colors.surface0 },
     content: { padding: compact ? 12 : 16, gap: 16 },
-    popoverContent: { width: "100%" as const, gap: 8 },
+    // Composer-pill popover (upstream Paseo #12088): the host gives a raw canvas capped at 440 tall (a capped sheet on a
+    // phone) with no scroll wrapper or padding, so the plugin fills it with its own scroller, as the plugin docs show.
+    popoverFrame: { flex: 1, minHeight: 0 },
+    popoverScroll: { flex: 1 },
+    popoverContent: { padding: compact ? 12 : 16, gap: 8 },
     group: { gap: 12 },
     section: { gap: 6 },
     workspace: { color: colors.foreground, fontSize: 15, fontWeight: "600" as const },

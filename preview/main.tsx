@@ -85,5 +85,11 @@ createRoot(document.getElementById("root")!).render(
         <AgentAsks theme={theme} compact={false} workspaceId="phone-reader-ws" agentId="phone-reader" />
       </ScrollView>
     </Frame>
+    {/* The desktop composer-pill popover since upstream Paseo #12088: a raw canvas, 420 wide and capped at 440 tall with
+        overflow hidden, and no host scroll wrapper. The long decision card outgrows it, so AgentAsks must scroll itself
+        to reach its answer buttons (test:popover). */}
+    <View testID="desktop-popover-bounded" style={{ width: 420, maxHeight: 440, overflow: "hidden", borderRadius: 12, borderWidth: 1, borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 }}>
+      <AgentAsks theme={theme} compact={false} workspaceId="phone-reader-ws" agentId="phone-reader" onOpenWide={() => {}} />
+    </View>
   </QueryClientProvider>,
 );

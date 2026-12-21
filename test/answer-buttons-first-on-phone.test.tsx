@@ -22,6 +22,7 @@ vi.mock("@getpaseo/plugin/client", () => ({
 vi.mock("@getpaseo/plugin/client/react-native", () => ({
   Icon: "Icon", ScrollView: "ScrollView", TextInput: "TextInput", useToast: () => host.toast,
 }));
+vi.mock("@getpaseo/plugin/client/ui", () => ({ ScrollView: "ScrollView" }));
 
 const READER = "reader-agent";
 const BODY = "The long card text the reader scrolls through.";
