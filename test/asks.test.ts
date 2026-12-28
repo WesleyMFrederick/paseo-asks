@@ -96,7 +96,7 @@ describe("asks", () => {
     await outbox.flush(AGENT);
     await outbox.flush(AGENT);
     expect(courier.sent).toHaveLength(1);
-    expect(courier.sent[0]!.text).toBe(`[asks] A1 (Squash-only merges?) resolved: b: squash-only. Note from the human: "and update AGENTS.md" (delivery ${courier.sent[0]!.messageId})`);
+    expect(courier.sent[0]!.text).toBe(`[asks] A1 (Squash-only merges?) resolved: b: squash-only. Note from the human: "and update AGENTS.md" If you already acted on this answer, do not act on it again. (delivery ${courier.sent[0]!.messageId})`);
   });
 
   it("batches several answers into one message", async () => {

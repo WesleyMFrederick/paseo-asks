@@ -292,7 +292,7 @@ export class AsksService {
         } else {
           const outcome = { actionId: action.id, label: action.label, note, by: "human" as const, at };
           write = () => this.store.update(ask.workspaceId, ask.id, { status: "done", outcome });
-          message = `${head} resolved: ${action.label}.${noted}`;
+          message = `${head} resolved: ${action.label}.${noted} If you already acted on this answer, do not act on it again.`;
         }
         break;
       }
