@@ -63,9 +63,9 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-async function openCard(compact: boolean) {
+async function openCard(compact: boolean, ask = decision) {
   host.rpc.mockImplementation(async (rpc) => {
-    if (rpc === listAsks) return { asks: [decision], latestRelays: latestRelays([decision]) };
+    if (rpc === listAsks) return { asks: [ask], latestRelays: latestRelays([ask]) };
     throw new Error("Unexpected RPC");
   });
   await queryClient.prefetchQuery({ queryKey: ["asks", "*"], queryFn: () => host.rpc(listAsks, {}) });
@@ -112,5 +112,19 @@ describe("Decision card answer buttons", () => {
     // Then
     const { button, body } = documentOrder();
     expect(body).toBeLessThan(button);
+  });
+});
+
+describe("An answer the agent has not received", () => {
+  it("Given a held answer, when its card opens, then it says in plain words that the answer is saved, before the technical reason", async () => {
+    // Given
+    const held: Ask = { ...decision, undelivered: { at: "2026-12-28T00:00:00Z", reason: "owner lookup failed", messages: [{ id: "m1", text: "[asks] A9 resolved: 1. Pick me." }] } };
+    // When
+    await openCard(false, held);
+    // Then
+    const shown = JSON.stringify(renderer!.toJSON());
+    expect(shown).toContain("Your answer is saved, but the agent has not received it yet.");
+    expect(shown.indexOf("Your answer is saved")).toBeLessThan(shown.indexOf("owner lookup failed"));
+    expect(shown).not.toContain("Not delivered yet:");
   });
 });

@@ -256,6 +256,7 @@ export class Outbox {
       }
       try {
         // The delivery id lets the thread spot a repeat: delivery is at least once (a lost acknowledgement re-sends).
+        // The id stays last on every message: cc-workflows-plugin's decision_ask matches Remind me messages with it at the end.
         await this.courier.send(target, batch.map((entry) => `${entry.text} (delivery ${entry.id})`).join("\n"), batch[0]!.id);
         for (const entry of batch) entry.state = "sent";
       } catch (error) {
