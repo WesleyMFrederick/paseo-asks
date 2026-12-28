@@ -298,7 +298,8 @@ function AskDetail({
       )}
       {ask.undelivered && (
         <View style={styles.undelivered}>
-          <Text style={styles.orphaned}>Not delivered yet: {ask.undelivered.reason}</Text>
+          <Text style={styles.orphaned}>Your answer is saved, but the agent has not received it yet.</Text>
+          <Text style={styles.undeliveredText}>{ask.undelivered.reason}</Text>
           {ask.undelivered.messages.map((message) => (
             <Text key={message.id} style={styles.undeliveredText}>{message.text}</Text>
           ))}
