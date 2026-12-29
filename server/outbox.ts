@@ -1,16 +1,26 @@
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
+/**
+ * What a message about an ask carries. `answer`: something the human decided or asked for. `reminder`: a bare Remind me
+ * press. `notice`: news from the plugin or another agent.
+ */
+export type DeliveryKind = "answer" | "reminder" | "notice";
+
 export interface Delivery {
   id: string;
   agentId: string;
   workspaceId: string;
   /** Absent for messages about asks in general, such as the nudge or a refresh. */
   askId?: string;
+  /** Absent on messages about asks in general, and on ones saved before kinds existed: those may be a human answer. */
+  kind?: DeliveryKind;
   text: string;
   createdAt: string;
   /** `held`: the owner could not be reached (gone, not paused, a failed resume, or sends kept failing); retried only by a flush for that agent. */
-  state: "pending" | "sent" | "failed" | "held";
+  state: "pending" | "sent" | "failed" | "held" | "retired";
+  /** Why a `retired` message is never sent. */
+  retired?: { at: string; reason: string };
   attempts: number;
   error?: string;
   /** Held because its owner cannot be woken; replayed onto the ask after a restart. */
@@ -52,6 +62,8 @@ export interface OutboxHooks {
   held?(deliveries: Delivery[], info: { reason: string; orphaned: boolean }): Promise<void>;
   /** Called after a batch was sent. Must be idempotent: a restart replays it for sent entries. */
   delivered?(deliveries: Delivery[]): Promise<void>;
+  /** Called after messages were retired unsent. Must be idempotent: a restart replays it for retired entries. */
+  retired?(deliveries: Delivery[]): Promise<void>;
 }
 
 const MAX_ATTEMPTS = 5;
@@ -71,6 +83,8 @@ export class Outbox {
   private seq = 0;
   /** Saved, but no flush takes them until `release` (or a restart): their ask write has not finished yet. */
   private readonly staged = new Set<string>();
+  /** Retired, but their ask write has not finished yet: kept on disk so a restart can replay it. */
+  private readonly retiring = new Set<Delivery>();
 
   constructor(
     root: string,
@@ -107,7 +121,7 @@ export class Outbox {
   }
 
   /** `staged`: kept from flushes until `release` or `remove`, for a message whose ask write follows. */
-  enqueue(input: Pick<Delivery, "agentId" | "workspaceId" | "askId" | "text">, options: { staged?: boolean } = {}): Delivery {
+  enqueue(input: Pick<Delivery, "agentId" | "workspaceId" | "askId" | "kind" | "text">, options: { staged?: boolean } = {}): Delivery {
     const delivery: Delivery = {
       ...input,
       id: `${this.now().getTime().toString(36)}-${(this.seq++).toString(36)}`,
@@ -159,6 +173,30 @@ export class Outbox {
     this.save();
   }
 
+  /**
+   * Gives up on this ask's unsent messages that `match` picks: they move to the state `retired` and are never sent.
+   * Contract: takes effect at once, without waiting for a running flush, which drops retired messages before each send.
+   * Only a message whose send had already started can still arrive; it then ends as `sent`.
+   */
+  async retire(ask: { workspaceId: string; id: string }, reason: string, match: (entry: Delivery) => boolean = () => true): Promise<Delivery[]> {
+    const given = this.unsent(ask).filter(match);
+    if (!given.length) return given;
+    const at = this.now().toISOString();
+    for (const entry of given) {
+      Object.assign(entry, { state: "retired", retired: { at, reason } });
+      this.retiring.add(entry);
+    }
+    this.save();
+    await this.hooks.retired?.(given);
+    for (const entry of given) this.retiring.delete(entry);
+    return given;
+  }
+
+  /** This ask's messages that no agent has received: pending or held. */
+  unsent(ask: { workspaceId: string; id: string }): Delivery[] {
+    return this.entries.filter((entry) => entry.workspaceId === ask.workspaceId && entry.askId === ask.id && (entry.state === "pending" || entry.state === "held"));
+  }
+
   /** A flush is running or queued; the timer skips a tick then rather than queue behind a slow wake. */
   busy(): boolean {
     return this.outstanding > 0;
@@ -173,6 +211,8 @@ export class Outbox {
       .then(async () => {
         const sent = this.entries.filter((entry) => entry.state === "sent");
         if (sent.length) await this.hooks.delivered?.(sent);
+        const retired = this.entries.filter((entry) => entry.state === "retired");
+        if (retired.length) await this.hooks.retired?.(retired);
         const groups = new Map<string, Delivery[]>();
         // Pending with an error: a send or owner lookup failed, which the ask shows as not delivered too.
         for (const entry of this.entries.filter((entry) => entry.state === "held" || (entry.state === "pending" && entry.error !== undefined))) {
@@ -180,7 +220,7 @@ export class Outbox {
           groups.set(key, [...(groups.get(key) ?? []), entry]);
         }
         for (const batch of groups.values()) {
-          await this.hooks.held?.(batch, { reason: batch[0]!.error ?? "not delivered", orphaned: batch[0]!.orphaned === true });
+          await this.reportHeld(batch, { reason: batch[0]!.error ?? "not delivered", orphaned: batch[0]!.orphaned === true });
         }
       })
       .catch((error) => console.error("[asks] outbox reconcile failed", error));
@@ -195,19 +235,23 @@ export class Outbox {
     for (const entry of due) {
       byAgent.set(entry.agentId, [...(byAgent.get(entry.agentId) ?? []), entry]);
     }
-    for (const [target, batch] of byAgent) {
+    for (const [target, taken] of byAgent) {
+      // Messages can be retired during any await below, so the batch is cut again after each one.
+      let batch = taken.filter(unretired);
       let state: AgentState;
       try {
         state = await this.courier.state(target);
       } catch (error) {
         // Not idle: a send could unarchive an owner the governor did not pause. Stays as it was, with the error shown.
         const reason = `owner lookup failed: ${error instanceof Error ? error.message : String(error)}`;
+        batch = batch.filter(unretired);
         for (const entry of batch) entry.error = reason;
         this.save();
-        await this.hooks.held?.(batch, { reason, orphaned: false });
+        await this.reportHeld(batch, { reason, orphaned: false });
         continue;
       }
-      if (state === "running") continue;
+      batch = batch.filter(unretired);
+      if (!batch.length || state === "running") continue;
       if (state === "gone") {
         await this.hold(batch, "agent is gone", true);
         continue;
@@ -239,12 +283,13 @@ export class Outbox {
           await this.hold(batch, woken.reason, false);
           continue;
         }
-        for (const entry of batch) this.trust(entry);
+        // Every message to this owner, retired ones too: their marks speak for the thread.
+        for (const entry of this.entries.filter((entry) => entry.agentId === target)) this.trust(entry);
       } else {
         // Trust covers the owner, not one batch: a new answer must not reach a thread an earlier resume left
         // unverified, even when the timer's flush sees only that answer. Resumed by hand: the governor appends a
         // `resumed` row only after its checks pass.
-        const unverified = this.entries.filter((entry) => entry.agentId === target && (entry.state === "pending" || entry.state === "held") && entry.unverified);
+        const unverified = this.entries.filter((entry) => entry.agentId === target && entry.state !== "sent" && entry.unverified);
         if (unverified.length) {
           const since = unverified.map((entry) => entry.wakeStartedAt ?? "").sort().at(-1) ?? "";
           if (!since || !(await this.courier.verified?.(target, since))) {
@@ -253,6 +298,11 @@ export class Outbox {
           }
           for (const entry of unverified) this.trust(entry);
         }
+      }
+      batch = batch.filter(unretired);
+      if (!batch.length) {
+        this.save();
+        continue;
       }
       try {
         // The delivery id lets the thread spot a repeat: delivery is at least once (a lost acknowledgement re-sends).
@@ -264,10 +314,10 @@ export class Outbox {
         for (const entry of batch) {
           entry.attempts += 1;
           entry.error = reason;
-          if (entry.attempts >= MAX_ATTEMPTS) entry.state = "held";
+          if (entry.attempts >= MAX_ATTEMPTS && unretired(entry)) entry.state = "held";
         }
         this.save();
-        await this.hooks.held?.(batch, { reason, orphaned: false });
+        await this.reportHeld(batch, { reason, orphaned: false });
         continue;
       }
       this.save();
@@ -277,9 +327,18 @@ export class Outbox {
 
   /** Keeps the batch, undelivered, until a flush for that agent finds it reachable. */
   private async hold(batch: Delivery[], reason: string, orphaned: boolean): Promise<void> {
-    for (const entry of batch) Object.assign(entry, { state: "held", error: reason, orphaned });
+    const kept = batch.filter(unretired);
+    for (const entry of kept) Object.assign(entry, { state: "held", error: reason, orphaned });
     this.save();
-    await this.hooks.held?.(batch, { reason, orphaned });
+    await this.reportHeld(kept, { reason, orphaned });
+  }
+
+  /** Runs the held hook, then takes back what it recorded for a message retired before or while it ran. */
+  private async reportHeld(batch: Delivery[], info: { reason: string; orphaned: boolean }): Promise<void> {
+    const kept = batch.filter(unretired);
+    if (kept.length) await this.hooks.held?.(kept, info);
+    const retired = kept.filter((entry) => !unretired(entry));
+    if (retired.length) await this.hooks.retired?.(retired);
   }
 
   private trust(entry: Delivery): void {
@@ -288,11 +347,18 @@ export class Outbox {
   }
 
   private save(): void {
-    // Held messages are not delivered yet, so like pending ones they are never trimmed.
-    const pending = this.entries.filter((entry) => entry.state === "pending" || entry.state === "held");
-    const settled = this.entries.filter((entry) => entry.state !== "pending" && entry.state !== "held").slice(-KEEP_DELIVERED);
+    // Held messages are not delivered yet, so like pending ones they are never trimmed. Retired ones are (the act log
+    // has their text), except while their `unverified` mark still protects the owner's thread.
+    const kept = (entry: Delivery) =>
+      entry.state === "pending" || entry.state === "held" || (entry.state === "retired" && (entry.unverified === true || this.retiring.has(entry)));
+    const pending = this.entries.filter(kept);
+    const settled = this.entries.filter((entry) => !kept(entry)).slice(-KEEP_DELIVERED);
     this.entries = [...settled, ...pending].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
     writeFileSync(`${this.path}.tmp`, JSON.stringify(this.entries, null, 2));
     renameSync(`${this.path}.tmp`, this.path);
   }
+}
+
+function unretired(entry: Delivery): boolean {
+  return entry.state !== "retired";
 }

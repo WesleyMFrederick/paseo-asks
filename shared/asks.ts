@@ -191,6 +191,9 @@ export const ReassignInputSchema = z.object({ workspaceId: z.string().min(1), id
 /** Close (mark done) an open ask whose owner is closed; `by` is the caller's agent id, recorded in the log. */
 export const CloseInputSchema = z.object({ workspaceId: z.string().min(1), id: z.string().min(1), reason: z.string().trim().min(1), by: z.string().trim().min(1) });
 
+/** Give up on a closed ask's undelivered messages; `includeHumanAnswers` is needed when any of them is, or may be, a human answer. */
+export const DismissInputSchema = CloseInputSchema.extend({ includeHumanAnswers: z.boolean().optional() });
+
 export const listAsks = defineRpc({
   name: "asks.list",
   input: z.object({ workspaceId: z.string().optional(), includeClosed: z.boolean().optional() }),

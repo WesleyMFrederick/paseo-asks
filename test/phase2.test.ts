@@ -110,6 +110,22 @@ describe("phase 2", () => {
     expect(sent).toEqual(["[asks] A1 (Merge PR #30) PR #30 merged."]);
   });
 
+  it("Given a subscribed PR ask, When its owner closes it while the PR check runs, Then no notice is queued", async () => {
+    // Given
+    await prAsk(true);
+    await new PrWatcher(store, service, async () => pr()).refresh();
+    const closing = new PrWatcher(store, service, async () => {
+      await store.update(WS, "A1", { status: "done" });
+      return pr({ state: "MERGED" });
+    });
+    // When
+    await closing.refresh();
+    await outbox.flush();
+    // Then
+    expect(store.get(WS, "A1")?.pr?.state).toBe("MERGED");
+    expect(sent).toEqual([]);
+  });
+
   it("does not tell an owner who did not subscribe, and does not bump the ask's age", async () => {
     await prAsk(false);
     const before = store.get(WS, "A1")!.updatedAt;

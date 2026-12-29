@@ -1,11 +1,15 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
-import { ACTION_KINDS, ASK_KINDS, ASK_STATUSES, OPEN_STATUSES, type Ask, type CloseInputSchema, type ReassignInputSchema, type RelayInputSchema } from "../shared/asks";
+import { ACTION_KINDS, ASK_KINDS, ASK_STATUSES, listAnswer, OPEN_STATUSES, type Ask, type CloseInputSchema, type DismissInputSchema, type ReassignInputSchema, type RelayInputSchema } from "../shared/asks";
 import { REFRESH } from "./nudge";
-import type { Delivery as OutboxDelivery, Outbox } from "./outbox";
+import type { Delivery as OutboxDelivery, DeliveryKind, Outbox } from "./outbox";
 import type { Reach } from "./reachability";
 import type { FlipLogEntry } from "./run-status";
 import type { AskStore, NewAsk } from "./store";
+import { dropUndelivered } from "./undelivered";
+
+/** The send action that only asks for a recap. Must match REMIND_ME_LABEL in cc-workflows-plugin src/decision-ask/src/asks-park.ts. */
+export const REMIND_ME_LABEL = "Remind me";
 
 export const INSTRUCTIONS = `Asks are the human's list of what you need from them, shown in Paseo outside this chat, with buttons that answer you.
 - Rule: never end a turn with a question, a choice or a request for the human in chat alone. Call ask_create first, then point to it ("see A3").
@@ -102,10 +106,22 @@ export interface ActLogEntry extends ActInput {
 /** What the daemon says about an agent; "gone" means unknown or archived. */
 export type OwnerState = "running" | "idle" | "closed" | "gone";
 
-/** One line per admin move or close of an ask whose owner is closed, and per sweep mark or relist of held answers; success or refusal. */
+/** A message no agent has received; no `kind` means it may be a human answer. */
+export type UnsentMessage = Pick<OutboxDelivery, "id" | "kind" | "text">;
+
+/** A closed ask the open list still shows because a message about it was not delivered. */
+export interface UndeliveredAsk extends Pick<Ask, "workspaceId" | "id" | "title" | "status" | "ownerAgentId"> {
+  at: string;
+  reason: string;
+  messages: UnsentMessage[];
+  /** `dismiss` refuses this ask unless `includeHumanAnswers` is true. */
+  needsIncludeHumanAnswers: boolean;
+}
+
+/** One line per admin move or close of an ask whose owner is closed, per sweep mark or relist of held answers, per dismiss (success or refusal), and per owner close that retired messages. */
 export interface AdminLogEntry {
   at: string;
-  verb: "reassign" | "close" | "clear_undelivered" | "relist_undelivered";
+  verb: "reassign" | "close" | "clear_undelivered" | "relist_undelivered" | "retire_unsent" | "dismiss_undelivered";
   workspaceId: string;
   id: string;
   by: string;
@@ -123,6 +139,8 @@ export interface AdminLogEntry {
   abandoned?: number;
   /** How many messages the `undelivered` record held when a `relist_undelivered` dropped its abandoned mark. */
   relisted?: number;
+  /** The messages a `retire_unsent` or `dismiss_undelivered` gave up on, in full: the outbox trims retired ones. */
+  messages?: UnsentMessage[];
 }
 
 /** The ask's owner is running or idle; only the owner may close or hand off its ask. */
@@ -173,6 +191,30 @@ export class AskNotFoundError extends Error {
   }
 }
 
+/** The ask is still open; only a closed ask's undelivered messages can be dismissed. */
+export class AskStillOpenError extends Error {
+  override readonly name = "AskStillOpenError";
+  constructor(detail: string) {
+    super(`AskStillOpenError: ${detail}`);
+  }
+}
+
+/** The ask has no undelivered messages to dismiss. */
+export class NothingUndeliveredError extends Error {
+  override readonly name = "NothingUndeliveredError";
+  constructor(detail: string) {
+    super(`NothingUndeliveredError: ${detail}`);
+  }
+}
+
+/** A message to dismiss is a human answer, or has no kind and may be one, and the caller did not say to include those. */
+export class HumanAnswerHeldError extends Error {
+  override readonly name = "HumanAnswerHeldError";
+  constructor(detail: string) {
+    super(`HumanAnswerHeldError: ${detail}`);
+  }
+}
+
 export class AsksService {
   constructor(
     private readonly store: AskStore,
@@ -208,7 +250,7 @@ export class AsksService {
           const sideChatChange = (current: Ask, next: Ask) => {
             if (agentId === current.ownerAgentId || !patch.status || next.status === current.status) return;
             const text = `[asks] ${current.id} (${current.title}) marked ${next.status.replace("_", " ")} in a side chat.`;
-            told = this.outbox.enqueue({ agentId: current.ownerAgentId, workspaceId: current.workspaceId, askId: current.id, text }, { staged: true });
+            told = this.outbox.enqueue({ agentId: current.ownerAgentId, workspaceId: current.workspaceId, askId: current.id, kind: kindFrom(agentId, current), text }, { staged: true });
           };
           let updated: Ask;
           try {
@@ -224,6 +266,7 @@ export class AsksService {
             this.outbox.release(told.id);
             void this.outbox.flush(told.agentId);
           }
+          if (patch.status && !OPEN_STATUSES.includes(patch.status)) await this.retireAfterOwnerClose(agentId, ask);
           return render(updated);
         }
         case "ask_resolve": {
@@ -234,8 +277,9 @@ export class AsksService {
           // A side chat (or any other agent) closing someone else's ask: the owner must hear about it, even when orphaned.
           const told =
             agentId !== ask.ownerAgentId ? `[asks] ${ask.id} (${ask.title}) resolved in a side chat${label ? `: ${label}` : ""}.${note ? ` Summary: ${note}` : ""}` : undefined;
-          const { next: resolved } = await this.journaled(ask, told, () => this.store.update(workspaceId, id, { status: "done", outcome }));
+          const { next: resolved } = await this.journaled(ask, told, kindFrom(agentId, ask), () => this.store.update(workspaceId, id, { status: "done", outcome }));
           if (told) void this.outbox.flush(ask.ownerAgentId);
+          await this.retireAfterOwnerClose(agentId, ask);
           return render(resolved);
         }
         case "ask_list": {
@@ -253,6 +297,23 @@ export class AsksService {
       const text = error instanceof z.ZodError ? z.prettifyError(error) : error instanceof Error ? error.message : String(error);
       return { text, isError: true };
     }
+  }
+
+  /**
+   * The owner finished its ask, so a Remind me or notice about it that is still on its way asks for nothing: retire
+   * those, whichever agent they target. Messages that are, or may be, human answers stay. Does nothing when `agentId`
+   * is not the owner or the ask is open again.
+   */
+  private async retireAfterOwnerClose(agentId: string, before: Ask): Promise<void> {
+    const { workspaceId, id } = before;
+    const stored = this.store.get(workspaceId, id);
+    if (!stored || stored.ownerAgentId !== agentId || OPEN_STATUSES.includes(stored.status)) return;
+    const reason = "the owner closed its ask";
+    const messages = this.outbox.unsent(stored).filter((entry) => !mayBeAnswer(entry)).map(({ id, kind, text }) => ({ id, kind, text }));
+    if (!messages.length) return;
+    // Logged first, so the text is on disk before the outbox may trim it. Nothing is awaited between the check and the retire.
+    this.log({ at: new Date().toISOString(), verb: "retire_unsent", workspaceId, id, by: agentId, reason, ownerAgentId: agentId, before: before.status, after: stored.status, messages });
+    await this.outbox.retire(stored, reason, (entry) => !mayBeAnswer(entry));
   }
 
   /**
@@ -280,6 +341,7 @@ export class AsksService {
     const noted = note ? ` Note from the human: "${note}"` : "";
     let write: () => Promise<Ask>;
     let message: string;
+    let kind: DeliveryKind = "answer";
     switch (input.verb) {
       case "action": {
         const action = ask.actions.find((candidate) => candidate.id === input.actionId);
@@ -288,6 +350,8 @@ export class AsksService {
         if (action.kind === "send") {
           // Checked and claimed under the store lock, so a concurrent second press is refused and its queued copy removed.
           write = () => this.store.claimSend(ask.workspaceId, ask.id);
+          // A bare Remind me only asks for a recap; any other send, or a note with it, is the human's instruction.
+          if (action.label === REMIND_ME_LABEL && !note) kind = "reminder";
           message = `${head} "${action.label}": ${action.prompt ?? action.label}.${noted} When it is done, call ask_resolve for ${ask.id}.`;
         } else {
           const outcome = { actionId: action.id, label: action.label, note, by: "human" as const, at };
@@ -310,7 +374,7 @@ export class AsksService {
         message = `${head} reply from the human: "${note}". Update or resolve ${ask.id} accordingly.`;
         break;
     }
-    const { next, queued } = await this.journaled(ask, message, write);
+    const { next, queued } = await this.journaled(ask, message, kind, write);
     // A human action is the only thing that may resume a paused owner, and only this ask's owner.
     // One flush only, and at most ACT_DEADLINE_MS of it: a slow resume must not outlast the client's request.
     const finished = await finishedWithin(this.outbox.flush(ask.ownerAgentId, { wake: true }), ACT_DEADLINE_MS);
@@ -326,9 +390,9 @@ export class AsksService {
    * was lost (at least once), never the reverse. The message is staged (no flush takes it) until the write succeeds; a
    * failed write, such as a refused second send, takes it back out. With no message, only the write runs.
    */
-  private async journaled(ask: Ask, text: string | undefined, write: () => Promise<Ask>): Promise<{ next: Ask; queued?: OutboxDelivery }> {
+  private async journaled(ask: Ask, text: string | undefined, kind: DeliveryKind, write: () => Promise<Ask>): Promise<{ next: Ask; queued?: OutboxDelivery }> {
     if (text === undefined) return { next: await write() };
-    const queued = this.outbox.enqueue({ agentId: ask.ownerAgentId, workspaceId: ask.workspaceId, askId: ask.id, text }, { staged: true });
+    const queued = this.outbox.enqueue({ agentId: ask.ownerAgentId, workspaceId: ask.workspaceId, askId: ask.id, kind, text }, { staged: true });
     try {
       const next = await write();
       this.outbox.release(queued.id);
@@ -339,9 +403,9 @@ export class AsksService {
     }
   }
 
-  /** Queue a message for the ask's owner; it goes out once the owner is between turns. */
+  /** Queue a notice for the ask's owner; it goes out once the owner is between turns. */
   notify(ask: Ask, text: string): OutboxDelivery {
-    const delivery = this.outbox.enqueue({ agentId: ask.ownerAgentId, workspaceId: ask.workspaceId, askId: ask.id, text });
+    const delivery = this.outbox.enqueue({ agentId: ask.ownerAgentId, workspaceId: ask.workspaceId, askId: ask.id, kind: "notice", text });
     void this.outbox.flush(ask.ownerAgentId);
     return delivery;
   }
@@ -401,7 +465,7 @@ export class AsksService {
         `Moved to ${toWs}/${movedId} (owner ${old} closed) by ${by}: ${reason}`);
       const { moved } = result;
       const text = `[asks] ${moved.id} (${moved.title}) is now yours. It moved from ${workspaceId}/${id}, whose owner ${old} is closed. Reason from ${by}: ${reason}. Check its facts, then ask_update or ask_resolve it.`;
-      this.outbox.enqueue({ agentId: toAgentId, workspaceId: toWs, askId: moved.id, text });
+      this.outbox.enqueue({ agentId: toAgentId, workspaceId: toWs, askId: moved.id, kind: "notice", text });
       void this.outbox.flush(toAgentId);
       this.log({ at: new Date().toISOString(), ...base, ownerAgentId: old, ownerState: seen.ownerState, movedTo: `${toWs}/${moved.id}`, before: ask.status, after: result.from.status });
       return result;
@@ -557,6 +621,60 @@ export class AsksService {
     return { closed, abandoned, relisted };
   }
 
+  /** The closed asks, in every workspace, that the open list still shows because a message was not delivered; newest first. */
+  undelivered(): { asks: UndeliveredAsk[] } {
+    const asks = listAnswer(this.store.list()).asks.flatMap((ask) => {
+      if (OPEN_STATUSES.includes(ask.status) || !ask.undelivered) return [];
+      const { workspaceId, id, title, status, ownerAgentId, undelivered: { at, reason } } = ask;
+      const messages = this.unsentMessages(ask);
+      return [{ workspaceId, id, title, status, ownerAgentId, at, reason, messages, needsIncludeHumanAnswers: messages.some(mayBeAnswer) }];
+    });
+    return { asks };
+  }
+
+  /**
+   * Give up on a closed ask's undelivered messages, in any workspace: they are retired (never sent) and the ask leaves
+   * the list. Logs who, why and each message in full. Refuses, changing nothing, when the ask is missing, open or has
+   * nothing undelivered, or when a message is, or may be, a human answer and `includeHumanAnswers` is not true.
+   */
+  async dismiss({ workspaceId, id, by, reason, includeHumanAnswers }: z.output<typeof DismissInputSchema>): Promise<{ ask: Ask }> {
+    const base = { verb: "dismiss_undelivered" as const, workspaceId, id, by, reason };
+    const before = this.store.get(workspaceId, id);
+    try {
+      if (!before) throw new AskNotFoundError(`no ask ${workspaceId}/${id}. Nothing was changed.`);
+      if (OPEN_STATUSES.includes(before.status)) throw new AskStillOpenError(`${workspaceId}/${id} is ${before.status}; close it first. Nothing was changed.`);
+      if (!before.undelivered) throw new NothingUndeliveredError(`${workspaceId}/${id} has no undelivered messages. Nothing was changed.`);
+      const messages = this.unsentMessages(before);
+      const answers = messages.filter(mayBeAnswer);
+      if (answers.length && !includeHumanAnswers) {
+        const texts = answers.map((message) => `- ${message.kind ?? "untagged"} ${message.id}: ${message.text}`).join("\n");
+        throw new HumanAnswerHeldError(
+          `${workspaceId}/${id} holds ${answers.length} message(s) that are, or may be, human answers. Nothing was changed. Read them; to give up on them too, pass includeHumanAnswers: true.\n${texts}`,
+        );
+      }
+      // Logged first, so the text is on disk before the outbox may trim it. Nothing is awaited between the checks and
+      // the retire, so a reopen cannot slip in.
+      this.log({ at: new Date().toISOString(), ...base, ownerAgentId: before.ownerAgentId, before: before.status, after: before.status, messages });
+      await this.outbox.retire(before, `dismissed by ${by}: ${reason}`);
+      // The retire cleared the outbox's messages from the record; this clears the ones the outbox no longer had.
+      await dropUndelivered(this.store, before, messages.map((message) => message.id));
+      return { ask: this.store.get(workspaceId, id)! };
+    } catch (error) {
+      this.log({ at: new Date().toISOString(), ...base, ownerAgentId: before?.ownerAgentId, before: before?.status, error: error instanceof Error ? error.message : String(error) });
+      throw error;
+    }
+  }
+
+  /** The ask's unsent messages: the outbox's, plus those its record lists that the outbox no longer holds as unsent. */
+  private unsentMessages(ask: Ask): UnsentMessage[] {
+    const unsent = this.outbox.unsent(ask);
+    const recorded = (ask.undelivered?.messages ?? []).filter((message) => !unsent.some((entry) => entry.id === message.id));
+    return [
+      ...unsent.map(({ id, kind, text }) => ({ id, kind, text })),
+      ...recorded.map(({ id, text }) => ({ id, kind: this.outbox.get(id)?.kind, text })),
+    ];
+  }
+
   private requireOpen(workspaceId: string, id: string): Ask {
     const ask = this.store.get(workspaceId, id);
     if (!ask) throw new AskNotFoundError(`no ask ${workspaceId}/${id}. Nothing was changed.`);
@@ -603,6 +721,16 @@ async function finishedWithin(work: Promise<void>, ms: number): Promise<boolean>
   } finally {
     clearTimeout(timer);
   }
+}
+
+/** What the owner hears when another agent changes its ask: the ask's side chat carries what the human decided there. */
+function kindFrom(agentId: string, ask: Ask): DeliveryKind {
+  return agentId === ask.discussionAgentId ? "answer" : "notice";
+}
+
+/** True for a human answer and for a message saved before kinds existed, which may be one. */
+function mayBeAnswer({ kind }: Pick<OutboxDelivery, "kind">): boolean {
+  return kind !== "reminder" && kind !== "notice";
 }
 
 function checkActions(actions: z.output<typeof ActionInput>[]): void {

@@ -1,11 +1,11 @@
-import { OPEN_STATUSES } from "../shared/asks";
+import { OPEN_STATUSES, type Ask } from "../shared/asks";
 import type { OutboxHooks } from "./outbox";
 import type { AskStore } from "./store";
 
 /**
- * Records on each ask the answers the outbox could not deliver yet, and clears the record once they go out.
- * Contract: each new record is computed under the store lock from the ask as it is at write time, so a reopen or a
- * sweep write that lands between the read and the write is never undone (e.g. a cleared abandoned mark put back).
+ * Records on each ask the answers the outbox could not deliver yet, and clears the record once they go out or are
+ * retired. Contract: each new record is computed under the store lock from the ask as it is at write time,
+ * because a retire can run beside a flush and neither may put back what the other removed.
  */
 export function undeliveredHooks(store: AskStore): OutboxHooks {
   return {
@@ -41,5 +41,23 @@ export function undeliveredHooks(store: AskStore): OutboxHooks {
         }, { touch: false });
       }
     },
+    // Removes only the retired messages. The owner was not reached, so an orphaned flag stays.
+    async retired(deliveries) {
+      for (const { id, workspaceId, askId } of deliveries) {
+        if (askId) await dropUndelivered(store, { workspaceId, id: askId }, [id]);
+      }
+    },
   };
+}
+
+/** Takes these messages off the ask's undelivered record; writes nothing when it has none of them. */
+export async function dropUndelivered(store: AskStore, { workspaceId, id }: Pick<Ask, "workspaceId" | "id">, messageIds: readonly string[]): Promise<void> {
+  if (!store.get(workspaceId, id)?.undelivered?.messages.some((message) => messageIds.includes(message.id))) return;
+  await store.update(workspaceId, id, {}, { touch: false, inLock: (current, next) => void (next.undelivered = without(current, messageIds)) });
+}
+
+/** The ask's undelivered record less these messages; undefined once none is left. */
+function without({ undelivered }: Ask, messageIds: readonly string[]): Ask["undelivered"] {
+  const messages = (undelivered?.messages ?? []).filter((message) => !messageIds.includes(message.id));
+  return messages.length ? { ...undelivered!, messages } : undefined;
 }
