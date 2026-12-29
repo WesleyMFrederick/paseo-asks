@@ -42,7 +42,7 @@ agent ──stdio MCP──▶ bridge.mjs ──HTTP 127.0.0.1──▶ plugin s
 - Answers are written to an on-disk outbox first. They're sent only when the agent is between turns, because a prompt sent mid-turn interrupts it, and several answers are batched into one message. A plugin restart loses nothing: at start the plugin replays each saved answer's delivery state onto its ask.
 - If the agent that raised an ask is archived, the plugin tries to wake it when you act on that ask (see "Paused owners" below). An answer it cannot deliver is never dropped: it stays in the outbox and the ask shows it as *not delivered*, with the reason and the text, until it goes out. An owner that cannot be woken (archived but not paused by the governor, or gone) also marks the ask *orphaned*; you can still close it, and the answer is kept on the ask.
 - Every Drop, Done, Reply or option press confirms who heard: the agent was told now, will be told when its current turn ends, or the answer is *held*: saved on the ask, not delivered yet, with the reason. A press waits at most 5 s for delivery (a resume can take a minute); past that it reports the answer as queued, and a hold shows on the ask once known. Acting on an ask that is already done or dropped fails with "A2 is already dropped; nothing was changed or sent", so a second press never re-sends. Each press, applied or refused, is one line in `act-log.jsonl` in the data folder.
-- A done or dropped ask stays listed, under **NOT DELIVERED**, while an answer to it has not gone out.
+- A done or dropped ask stays listed, under **NOT DELIVERED**, while a message about it has not gone out. See "Finished asks that stay listed" below.
 - A send that fails, or an owner lookup that fails, also shows on the ask with its error. A failed send is retried up to 5 times, then held.
 - Ask ids count per workspace: "A2" in one workspace and "A2" in another are different asks with different owners.
 
@@ -65,6 +65,25 @@ Configure it with `wake.json` in the data folder (`~/.paseo/plugin-data/asks/wak
 - A held answer is retried only for that agent: when the human acts on its ask again (the only retry that wakes), its turn ends, or it is archived.
 - When the answer finally goes out, the ask's *not delivered* record and *orphaned* flag clear.
 - A malformed `wake.json` is logged at plugin start, and no owner is woken.
+
+## Finished asks that stay listed
+
+The plugin tags each message about an ask, because only some of them still matter once the ask is finished:
+
+- **answer**: anything you decided or asked for. An option pick, Done, Drop, a reply, any send action such as "Merge PR", a **Remind me** with a note, and what a side chat settled with you.
+- **reminder**: a **Remind me** press with no note.
+- **notice**: news from the plugin or another agent. A PR change, a reassign, or a close or status change by an agent that is neither the owner nor the ask's side chat.
+
+A message saved before tags existed has none; it may be an answer, so it is treated as one.
+
+When the agent that owns an ask closes it (`ask_resolve`, or `ask_update` to done or dropped), its unsent reminders and notices are given up, so the ask leaves the list. Answers stay, and are still delivered. A close by any other agent gives up nothing.
+
+What is left can be listed and cleared from a terminal, in any workspace (see "From a terminal"):
+
+- `/undelivered` lists every closed ask still shown as not delivered, with its messages and whether clearing it needs `includeHumanAnswers`.
+- `/dismiss` gives up on one closed ask's messages. It fails and changes nothing when the ask is missing (`AskNotFoundError`), open (`AskStillOpenError`) or has nothing undelivered (`NothingUndeliveredError`), or when a message is or may be an answer (`HumanAnswerHeldError`, which quotes each one). Read those first; `"includeHumanAnswers": true` gives them up too.
+
+A message given up is never sent, and its full text is kept in `act-log.jsonl`. A send already under way cannot be recalled, so that message can still arrive.
 
 ## Delivery contract
 
@@ -111,6 +130,10 @@ curl -s -H "authorization: Bearer $T" -X POST localhost:$P/discuss -d '{"workspa
 # Relay asks to the agent whose reply pointed at them (the harness does this at turn end), in pointer order:
 curl -s -H "authorization: Bearer $T" -X POST localhost:$P/relay \
   -d '{"readerAgentId":"agent-…","asks":[{"workspaceId":"wks_…","id":"A3"}]}'
+# List the finished asks still shown as not delivered, in every workspace, then clear one ("by" is your agent id):
+curl -s -H "authorization: Bearer $T" -X POST localhost:$P/undelivered -d '{}' | jq .asks
+curl -s -H "authorization: Bearer $T" -X POST localhost:$P/dismiss \
+  -d '{"workspaceId":"wks_…","id":"A3","reason":"the work is finished","by":"agent-…"}'
 ```
 
 ## Develop

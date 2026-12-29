@@ -3,7 +3,7 @@ import { join } from "node:path";
 import type { PaseoApi } from "@getpaseo/client";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import type { AgentTimelineItem } from "@getpaseo/protocol/agent-types";
-import { actOnAsk, CloseInputSchema, discussAsk, listAnswer, listAsks, OPEN_STATUSES, ReassignInputSchema, refreshAsks, RelayInputSchema } from "./shared/asks";
+import { actOnAsk, CloseInputSchema, discussAsk, DismissInputSchema, listAnswer, listAsks, OPEN_STATUSES, ReassignInputSchema, refreshAsks, RelayInputSchema } from "./shared/asks";
 import { AgentDirectory } from "./server/agents";
 import { installBridge } from "./server/bridge";
 import { discuss } from "./server/discuss";
@@ -156,6 +156,10 @@ export default function contribute(server: PluginServerContext) {
     "/reassign": async (input) => service.reassign(ReassignInputSchema.parse(input)),
     // Mark done an open ask whose owner is closed; refused while the owner is running or idle.
     "/close": async (input) => service.close(CloseInputSchema.parse(input)),
+    // Every closed ask, in any workspace, still listed because a message about it was not delivered.
+    "/undelivered": async () => service.undelivered(),
+    // Give up on a closed ask's undelivered messages, in any workspace; refused while the ask is open.
+    "/dismiss": async (input) => service.dismiss(DismissInputSchema.parse(input)),
   });
   const timer = setInterval(() => {
     // A tick during a running flush (a slow resume) is skipped, not queued behind it.
