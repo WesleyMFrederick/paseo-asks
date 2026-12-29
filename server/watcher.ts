@@ -1,4 +1,4 @@
-import { prUrlOf, type Ask } from "../shared/asks";
+import { OPEN_STATUSES, prUrlOf, type Ask } from "../shared/asks";
 import { describePrChange, watchedAsks, type FetchPr } from "./github";
 import type { AsksService } from "./service";
 import type { AskStore } from "./store";
@@ -31,10 +31,10 @@ export class PrWatcher {
         continue;
       }
       const change = ask.pr ? describePrChange(ask.pr, pr) : null;
-      const current = this.store.get(ask.workspaceId, ask.id);
-      if (!current) continue;
-      await this.store.update(ask.workspaceId, ask.id, { pr }, { touch: false });
-      if (change && current.subscribe && !current.orphaned) {
+      if (!this.store.get(ask.workspaceId, ask.id)) continue;
+      const current = await this.store.update(ask.workspaceId, ask.id, { pr }, { touch: false });
+      // The ask can close while gh runs; a notice about it would then only keep it listed as not delivered.
+      if (change && current.subscribe && !current.orphaned && OPEN_STATUSES.includes(current.status)) {
         this.service.notify(current, `[asks] ${current.id} (${current.title}) ${change}.`);
       }
     }
